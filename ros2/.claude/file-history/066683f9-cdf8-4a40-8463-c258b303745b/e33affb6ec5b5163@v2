@@ -1,0 +1,106 @@
+# Autobag cleanup findings — 2026-04-19
+
+Two scans run against `/home/ros2/autobag/` at HEAD:
+1. Dead-code audit of Python + C++ + YAML + launch files.
+2. Magic-number audit against the existing config files.
+
+## 1. Dead code
+
+### Likely dead (safe to delete)
+
+| Location | Finding |
+|---|---|
+| `src/cypick_msgs/msg/RobotServerObservation.msg` | Defined; zero references in the tree. |
+| `src/cypick_msgs/srv/PickInfo.srv` | Defined; zero references. |
+| `src/cypick_msgs/srv/PrintAndPick.srv` | Defined; zero references. |
+| `src/cypick_msgs/srv/SetZPLData.srv` | Defined; zero references. |
+| `src/cypick/cypick/detection_server_node.py:75-76` | `self.workspace_name`, `self.workflow_id` declared for the old Roboflow workflow path; code switched to direct inference (`self.model_id`). Values are loaded but never read. |
+| `src/cypick/cypick/system_monitor.py:287-289` | 3 lines of commented-out pre-2025-11-04 vacuum-sensor code. |
+| `src/cypick/config/move_config.yaml.bak` | Stale backup (Mar 26). |
+| `src/cypick/config/system_config.yaml.bak` | Stale backup (Apr 8). |
+| `src/cypick/cypick/detection_node_review.md` | Orphan code-review doc inside the Python package. |
+| `src/cypick/cypick/ur_rtde_bridge.py` | Launch entry was removed (see `launch/cypick.launch.py:92`), but the file remains. |
+| `src/cypick/setup.py:29,33` | `test_pick` and `tag_overlay_node` entry points reference modules that no longer exist. Will fail at `colcon build` install of entry points. |
+
+### Uncertain / review
+
+| Location | Finding |
+|---|---|
+| `src/cypick_robot_server/` (whole C++ package) | A parallel rewrite of `robot_server.py`. Not launched. Keep if it is WIP; otherwise delete to remove duplication. |
+| `src/cypick/cypick/picker.py:155-158` | `legacy_state_pub` + `legacy_state_num_pub` publish on `/line_item_state_machine_*` for the old dashboard. Actively used — keep until dashboard is migrated. |
+| `src/cypick/cypick/robot_server.py` size_gate config keys | `size_gate_units` / `size_gate_tolerance_pct` are read into `self.config` but never queried by `robot_urscript_generator.py`. Double-check before removing — the values may be consumed by a downstream helper I did not read end-to-end. |
+
+### Recommended follow-ups
+
+- Delete the 4 orphaned `.msg`/`.srv` files and regenerate `cypick_msgs` interfaces.
+- Delete both `*.yaml.bak` files; git history already has the rollback point.
+- Move `detection_node_review.md` out of `src/cypick/cypick/` (either delete or move under `docs/`).
+- Remove `ur_rtde_bridge.py` or re-wire it into the launch file.
+- Fix `setup.py` entry points: drop `test_pick` and `tag_overlay_node` until the files exist.
+
+## 2. Magic numbers — applied
+
+### YAML bug found and fixed
+
+`system_config.yaml` had **two top-level `api_node:` blocks** (old lines 131 and 159). YAML merges them by taking the last one, so `flask_host`, `flask_port`, `service_wait_timeout`, and `service_call_timeout` were silently **dropped** from the parameter server. Merged into one block; added the new `http_*_timeout_sec` keys alongside.
+
+### Config keys added
+
+```yaml
+picker:
+  max_consecutive_fails: 3
+  service_wait_timeout_sec: 2.0
+  service_call_poll_interval_sec: 0.1
+  bin_present_timeout_sec: 60.0
+  grip_check_delay_sec: 0.3
+  drop_delay_sec: 0.5
+  state_publish_rate_hz: 2.0
+  error_report_timeout_sec: 660.0
+  wms_close_bin_timeout_sec: 10.0
+
+best_pick:
+  detection_service_check_interval_sec: 2.0
+  detection_service_wait_timeout_sec: 5.0
+
+bin_present:
+  port: /dev/arduino_opta
+  baud: 115200
+  publish_rate_hz: 10.0
+  reconnect_delay_sec: 2.0
+
+api_node:
+  http_upstream_timeout_sec: 5.0
+  http_form_resolve_timeout_sec: 10.0
+  http_picker_reset_timeout_sec: 30.0
+```
+
+### Code changes
+
+| File | Lines touched | Replaced literal(s) |
+|------|---------------|---------------------|
+| `cypick/cypick/picker.py` | param block, `_publish_state` timer, `_call_move`, `_call_trigger`, `_call_best_pick`, bin-present wait, grip-check delay, drop delay, `_report_error` timeout, `_call_wms_close_bin` timeout | `2.0`, `0.1` (×3), `60.0`, `0.3`, `0.5`, `0.5` (timer), `660`, `10` |
+| `cypick/cypick/best_pick_server.py` | param block, detection-check timer, `call_detection_service_sync` | `2.0`, `5.0` |
+| `cypick/cypick/bin_present_node.py` | param block, publish timer, reconnect sleep | `0.1` (timer), `2` (sleep) |
+| `cypick/cypick/api_node.py` | `main()` config dict, four HTTP proxies, `/picker/reset` HTTP call | `5`, `5`, `10`, `5`, `30` |
+
+Compile-checked with `python3 -m py_compile` for all four files; YAML validated with `yaml.safe_load`.
+
+### Not touched (on purpose)
+
+- `picker.py:598` `time.sleep(6)` after the reset URScript — empirical "longer than motion takes" wait, comment in place. Could move to config if you want tunability, but the existing comment documents intent.
+- `detection_server_node.py:184` `self.create_timer(0.5, …)` live-observation heartbeat — 2 Hz dashboard feed; extracting is trivial but nobody retunes this at runtime.
+- ArUco detector parameters in `detection_server_node.py` and `camera_extrinsics_calibrator.py` — opinionated OpenCV defaults. Consider `camera_extrinsics.*` keys if you start tuning these; I did not move them speculatively.
+- `best_pick_server.py:208` `while not future.done() and timeout_count < 200` — tied to the `spin_once` iteration timeout; semantics are fine.
+- `web/auto_pick.py` workspace/home-pose hardcodes — demo-script duplication of `system_config.yaml`. Better fix is to delete this file (section 1 candidate) than to wire it to config; flagging rather than changing.
+- `camera_extrinsics_calibrator.py` `MARKER_SIZE_M = 0.0335` — already a named constant at module scope; moving to YAML is low value unless the marker changes.
+- Robot-motion constants already owned by `robot_motion:`, `urscript_gen:`, `waypoints:` — untouched.
+
+### Verification checklist
+
+- [ ] `colcon build --packages-select cypick` clean.
+- [ ] Launch `cypick.launch.py` and verify `ros2 param list /picker_node` shows the new `picker.*` keys.
+- [ ] Dashboard live-edit of `picker.grip_check_delay_sec` should apply without node restart (picker does not currently register a param-change callback for the new keys; treat as restart-required unless you add one — see `feedback_param_liveness.md`).
+
+## 3. Design doc
+
+See `docs/ros2-node-architecture.md` + PNG renders under `docs/diagrams/`.

@@ -1,0 +1,6 @@
+{"timestamp":46723,"category":"browser.usage","name":"interaction","extra":{"source":"nav-bar","glean_timestamp":"1769451325177","flow_id":"{6800d2c9-31ff-491a-816c-ca1d9d641ea3}","widget_id":"urlbar-input"}}
+{"timestamp":193214,"category":"browser.usage","name":"interaction","extra":{"flow_id":"{6800d2c9-31ff-491a-816c-ca1d9d641ea3}","widget_id":"tabs-newtab-button","glean_timestamp":"1769451471668","source":"tabs-bar"}}
+{"timestamp":355554,"category":"browser.usage","name":"interaction","extra":{"source":"tabs-bar","glean_timestamp":"1769451634008","widget_id":"tab-close-button","flow_id":"{6800d2c9-31ff-491a-816c-ca1d9d641ea3}"}}
+{"timestamp":357757,"category":"browser.usage","name":"interaction","extra":{"glean_timestamp":"1769451636211","source":"tabs-bar","flow_id":"{6800d2c9-31ff-491a-816c-ca1d9d641ea3}","widget_id":"tab-close-button"}}
+{"timestamp":443374,"category":"browser.usage","name":"interaction","extra":{"widget_id":"urlbar-input","glean_timestamp":"1769451721828","flow_id":"{6800d2c9-31ff-491a-816c-ca1d9d641ea3}","source":"nav-bar"}}
+{"timestamp":456019,"category":"browser.usage","name":"interaction","extra":{"source":"tabs-bar","glean_timestamp":"1769451734473","flow_id":"{6800d2c9-31ff-491a-816c-ca1d9d641ea3}","widget_id":"cmd-closeWindow"}}

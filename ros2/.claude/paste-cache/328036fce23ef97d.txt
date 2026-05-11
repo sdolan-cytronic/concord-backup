@@ -1,0 +1,87 @@
+{
+  "version": "1.0",
+  "inputs": [
+    {
+      "type": "InferenceImage",
+      "name": "image"
+    }
+  ],
+  "steps": [
+    {
+      "type": "roboflow_core/roboflow_object_detection_model@v1",
+      "name": "model",
+      "images": "$inputs.image",
+      "model_id": "carton-eez7p/wholesalebb-6jans-instant-14",
+      "confidence": 0.8,
+      "iou_threshold": 0.5,
+      "max_detections": 10,
+      "max_candidates": 100
+    },
+    {
+      "type": "roboflow_core/property_definition@v1",
+      "name": "count_objects",
+      "data": "$steps.model.predictions",
+      "operations": [
+        {
+          "type": "SequenceLength"
+        }
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "type": "JsonField",
+      "name": "count_objects",
+      "coordinates_system": "own",
+      "selector": "$steps.count_objects.output"
+    },
+    {
+      "type": "JsonField",
+      "name": "predictions",
+      "coordinates_system": "own",
+      "selector": "$steps.model.predictions"
+    }
+  ],
+  "metadata": {
+    "ui": {
+      "nodes": {
+        "$inputs": {
+          "x": 0,
+          "y": 0
+        },
+        "$steps.model": {
+          "x": 0,
+          "y": 242
+        },
+        "$steps.count_objects": {
+          "x": 0,
+          "y": 393
+        },
+        "$outputs": {
+          "x": 0,
+          "y": 534
+        }
+      },
+      "edges": [
+        {
+          "source": "$inputs",
+          "target": "$steps.model",
+          "inputProperty": "images",
+          "sourceSelector": "image"
+        },
+        {
+          "source": "$steps.model",
+          "target": "$steps.count_objects",
+          "inputProperty": "data",
+          "sourceSelector": "predictions"
+        },
+        {
+          "source": "$steps.count_objects",
+          "target": "$outputs",
+          "sourceSelector": "output"
+        }
+      ],
+      "groups": []
+    }
+  }
+}

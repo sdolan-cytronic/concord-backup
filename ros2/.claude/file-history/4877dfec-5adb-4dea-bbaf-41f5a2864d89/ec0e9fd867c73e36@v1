@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""
+Picker node — unified pick service that replaces auto_pick.py and line_item v1/v2.
+
+Exposes:
+  /pick             LineItem service  — start a pick order
+  /picker/reset     Trigger service   — emergency reset to home
+  /picker/status    Trigger service   — current state + stats
+
+Subscribes:
+  /bin_present      Bool              — bin proximity sensor
+  /robot_ready      Bool              — robot connection state
+  /robot_ok_for_command  Bool         — URScript socket state
+  /suction_grasp_quality GripQuality  — grip feedback
+
+Publishes:
+  /picker/state     String            — current state name
+  /picker/state_num Int32             — numeric state for pick_recorder
+"""
+
+import json
+import socket
+import time
+import threading
+
+import rclpy
+from rclpy.node import Node
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+
+from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import Bool, Int32, String
+from std_srvs.srv import Trigger
+
+from cypick_msgs.srv import LineItem, MoveRobot, BestPick
+
+try:
+    from cypick_msgs.msg import GripQuality
+    _HAS_GRIP_MSG = True
+except ImportError:
+    _HAS_GRIP_MSG = False
+
+
+# State numbers (compatible with pick_recorder expectations)
+STATE_IDLE = 0
+STATE_WAITING_BIN = 1
+STATE_DETECTING = 5
+STATE_PICKING = 6
+STATE_TRANSPORTING = 10
+STATE_DROPPING = 18
+STATE_DROP_SUCCESS = 20
+STATE_BAGGING = 22
+STATE_ERROR = 30
+STATE_RESETTING = 31
+
+STATE_NAMES = {
+    STATE_IDLE: 'IDLE',
+    STATE_WAITING_BIN: 'WAITING_BIN',
+    STATE_DETECTING: 'DETECTING',
+    STATE_PICKING: 'PICKING',
+    STATE_TRANSPORTING: 'TRANSPORTING',
+    STATE_DROPPING: 'DROPPING',
+    STATE_DROP_SUCCESS: 'DROP_SUCCESS',
+    STATE_BAGGING: 'BAGGING',
+    STATE_ERROR: 'ERROR',
+    STATE_RESETTING: 'RESETTING',
+}
+
+
+class PickerNode(Node):
+
+    def __init__(self):
+        super().__init__('picker_node')
+
+        # Callback groups: pick service runs on its own thread so it can block
+        self._pick_cb_group = MutuallyExclusiveCallbackGroup()
+        self._service_cb_group = ReentrantCallbackGroup()
+
+        # --- Parameters ---
+        def _p(name, default):
+            self.declare_parameter(name, default)
+            return self.get_parameter(name).value
+
+        # Picker config
+        self.require_bin_present = _p('picker.require_bin_present', False)
+        self.pick_offset_x = _p('picker.pick_offset_x', -0.025)
+        self.pick_offset_y = _p('picker.pick_offset_y', -0.005)
+        self.pick_offset_z = _p('picker.pick_offset_z', 0.0)
+        self.events_url = _p('picker.events_url', 'http://localhost:9091')
+        self.max_consecutive_fails = int(_p('picker.max_consecutive_fails', 3))
+        self.service_wait_timeout_sec = float(_p('picker.service_wait_timeout_sec', 2.0))
+        self.service_call_poll_interval_sec = float(_p('picker.service_call_poll_interval_sec', 0.1))
+        self.bin_present_timeout_sec = float(_p('picker.bin_present_timeout_sec', 60.0))
+        self.grip_check_delay_sec = float(_p('picker.grip_check_delay_sec', 0.3))
+        self.drop_delay_sec = float(_p('picker.drop_delay_sec', 0.5))
+        self.state_publish_rate_hz = float(_p('picker.state_publish_rate_hz', 2.0))
+        self.error_report_timeout_sec = float(_p('picker.error_report_timeout_sec', 660.0))
+        self.wms_close_bin_timeout_sec = float(_p('picker.wms_close_bin_timeout_sec', 10.0))
+
+        # WMS
+        self.wms_close_bin_url = _p('network.wms_close_bin_url',
+                                    'https://api.cytronic.ai/picker/complete/')
+        self.wms_auth_token = _p('network.wms_auth_token', '')
+
+        # Andon pins (-1 = disabled; picker.set_andon skips pins <0)
+        self.andon_green = _p('andon.green_output', -1)
+        self.andon_amber = _p('andon.amber_output', -1)
+        self.andon_red = _p('andon.red_output', -1)
+        self.andon_buzzer = _p('andon.buzzer_output', -1)
+
+        # Robot config (read from shared config)
+        self.robot_ip = _p('network.robot_ip', '192.168.203.105')
+        self.urscript_port = _p('network.urscript_port', 30002)
+        self.vacuum_pin = _p('io_pins.vacuum_output', 4)
+        self.moving_reg = _p('io_pins.robot_moving_rtde_register', 12)
+        self.in_bin_reg = _p('io_pins.robot_in_or_over_bin_rtde_register', 13)
+
+        # Workspace bounds
+        self.ws_x_min = _p('workspace.x_min_limit', -0.45)
+        self.ws_x_max = _p('workspace.x_max_limit', 0.25)
+        self.ws_y_min = _p('workspace.y_min_limit', 0.45)
+        self.ws_y_max = _p('workspace.y_max_limit', 0.9)
+        self.ws_floor = _p('workspace.floor', -0.0427)
+        self.ws_ceiling = _p('workspace.ceiling', 0.32)
+
+        # Waypoints (for reset script)
+        self.home_x = _p('waypoints.home_pose_x', 0.228)
+        self.home_y = _p('waypoints.home_pose_y', 0.424)
+        self.home_z = _p('waypoints.home_pose_z', 0.439)
+        self.safe_bin_x = _p('waypoints.safe_high_bin_center_pose_x', 0.017)
+        self.safe_bin_y = _p('waypoints.safe_high_bin_center_pose_y', 0.494)
+        self.safe_bin_z = _p('waypoints.safe_high_bin_center_pose_z', 0.489)
+        self.ori_rx = _p('waypoints.default_orientation_rx', -3.14159)
+        self.ori_ry = _p('waypoints.default_orientation_ry', 0.0)
+        self.ori_rz = _p('waypoints.default_orientation_rz', 0.0)
+
+        # --- State ---
+        self._state = STATE_IDLE
+        self._state_lock = threading.Lock()
+        self._abort_flag = threading.Event()
+        self._busy = False
+        self.bin_present = False
+        self.robot_ready = False
+        self.robot_ok = False
+        self.grip_quality = 0
+        self.picks_completed = 0
+        self.picks_failed = 0
+
+        # --- Subscriptions ---
+        self.create_subscription(Bool, '/bin_present',
+                                 lambda m: setattr(self, 'bin_present', m.data), 10)
+        self.create_subscription(Bool, '/robot_ready',
+                                 lambda m: setattr(self, 'robot_ready', m.data), 10)
+        self.create_subscription(Bool, '/robot_ok_for_command',
+                                 lambda m: setattr(self, 'robot_ok', m.data), 10)
+        if _HAS_GRIP_MSG:
+            self.create_subscription(GripQuality, '/suction_grasp_quality',
+                                     lambda m: setattr(self, 'grip_quality', m.quality), 10)
+
+        # --- Publishers ---
+        self.state_pub = self.create_publisher(String, '/picker/state', 10)
+        self.state_num_pub = self.create_publisher(Int32, '/picker/state_num', 10)
+        # Backward compat: dashboard listens on these old line_item topics
+        self.legacy_state_pub = self.create_publisher(
+            String, '/line_item_state_machine_state', 10)
+        self.legacy_state_num_pub = self.create_publisher(
+            Int32, '/line_item_state_machine_num', 10)
+        self.create_timer(1.0 / max(0.01, self.state_publish_rate_hz),
+                          self._publish_state)
+
+        # --- Persistent service clients ---
+        self.best_pick_client = self.create_client(BestPick, '/get_best_pick')
+        self.move_clients = {}
+        for svc in ['/robot_arm_move_from_home_to_bin_pick',
+                     '/robot_arm_move_from_bin_thru_home_to_tote',
+                     '/robot_arm_move_from_tote_thru_home_to_pick_from_bin',
+                     '/robot_arm_move_from_home_to_tote',
+                     '/robot_jog_relative']:
+            self.move_clients[svc] = self.create_client(MoveRobot, svc)
+
+        self.trigger_clients = {}
+        for svc in ['/robot_arm_drop_item',
+                     '/robot_arm_drop_item_into_autobagger',
+                     '/robot_arm_move_from_bin_to_home_position',
+                     '/robot_arm_move_from_tote_to_home_position',
+                     '/robot_arm_cycle_autobagger',
+                     '/suction_on', '/suction_off']:
+            self.trigger_clients[svc] = self.create_client(Trigger, svc)
+
+        # --- Services ---
+        self.create_service(LineItem, '/pick', self._pick_callback,
+                           callback_group=self._pick_cb_group)
+        self.create_service(Trigger, '/picker/reset', self._reset_callback,
+                           callback_group=self._service_cb_group)
+        self.create_service(Trigger, '/picker/status', self._status_callback,
+                           callback_group=self._service_cb_group)
+
+        self.get_logger().info('Picker node ready — /pick, /picker/reset, /picker/status')
+
+    # ================================================================
+    # State management
+    # ================================================================
+    def _set_state(self, state):
+        with self._state_lock:
+            self._state = state
+
+    def _publish_state(self):
+        with self._state_lock:
+            s = self._state
+        name = STATE_NAMES.get(s, 'UNKNOWN')
+        self.state_pub.publish(String(data=name))
+        self.state_num_pub.publish(Int32(data=s))
+        self.legacy_state_pub.publish(String(data=name))
+        self.legacy_state_num_pub.publish(Int32(data=s))
+
+    # ================================================================
+    # Service client helpers
+    # ================================================================
+    def _call_move(self, service_name, x, y, z, timeout=30.0):
+        """Call a MoveRobot service. Returns (success, message)."""
+        client = self.move_clients.get(service_name)
+        if not client:
+            return False, f'No client for {service_name}'
+        if not client.wait_for_service(timeout_sec=self.service_wait_timeout_sec):
+            return False, f'{service_name} not available'
+
+        req = MoveRobot.Request()
+        req.target_pose = PoseStamped()
+        req.target_pose.pose.position.x = x
+        req.target_pose.pose.position.y = y
+        req.target_pose.pose.position.z = z
+        req.target_pose.pose.orientation.w = 1.0
+
+        future = client.call_async(req)
+        # Spin until done or abort
+        start = time.monotonic()
+        while not future.done():
+            if self._abort_flag.is_set():
+                return False, 'aborted'
+            if time.monotonic() - start > timeout:
+                return False, f'{service_name} timed out'
+            time.sleep(self.service_call_poll_interval_sec)
+
+        result = future.result()
+        return result.success, result.message
+
+    def _call_trigger(self, service_name, timeout=30.0):
+        """Call a Trigger service. Returns (success, message)."""
+        client = self.trigger_clients.get(service_name)
+        if not client:
+            return False, f'No client for {service_name}'
+        if not client.wait_for_service(timeout_sec=self.service_wait_timeout_sec):
+            return False, f'{service_name} not available'
+
+        future = client.call_async(Trigger.Request())
+        start = time.monotonic()
+        while not future.done():
+            if self._abort_flag.is_set():
+                return False, 'aborted'
+            if time.monotonic() - start > timeout:
+                return False, f'{service_name} timed out'
+            time.sleep(self.service_call_poll_interval_sec)
+
+        result = future.result()
+        return result.success, result.message
+
+    def _call_best_pick(self, expected_width=0.0, expected_length=0.0,
+                        tolerance_pct=0.0, units=''):
+        """Call /get_best_pick. Returns (success, detection_or_none, message)."""
+        if not self.best_pick_client.wait_for_service(timeout_sec=self.service_wait_timeout_sec):
+            return False, None, 'best_pick service not available'
+
+        req = BestPick.Request()
+        req.expected_width = float(expected_width)
+        req.expected_length = float(expected_length)
+        req.tolerance_pct = float(tolerance_pct)
+        req.units = units or ''
+
+        future = self.best_pick_client.call_async(req)
+        start = time.monotonic()
+        while not future.done():
+            if self._abort_flag.is_set():
+                return False, None, 'aborted'
+            if time.monotonic() - start > 30.0:
+                return False, None, 'best_pick timed out'
+            time.sleep(self.service_call_poll_interval_sec)
+
+        result = future.result()
+        if not result.success:
+            return False, None, result.message
+        return True, result.detection, result.message
+
+    def _check_grip(self):
+        """Check if we have a grip."""
+        return self.grip_quality >= 1
+
+    # ================================================================
+    # Andon lights
+    # ================================================================
+    def _set_andon(self, green=False, amber=False, red=False, buzzer=False):
+        """Set andon lights via URScript. Disabled until pin mapping is known.
+        Only pins with non-negative values are touched."""
+        lines = []
+        if self.andon_green >= 0:
+            lines.append(f'  set_digital_out({self.andon_green}, {str(green)})')
+        if self.andon_amber >= 0:
+            lines.append(f'  set_digital_out({self.andon_amber}, {str(amber)})')
+        if self.andon_red >= 0:
+            lines.append(f'  set_digital_out({self.andon_red}, {str(red)})')
+        if self.andon_buzzer >= 0:
+            lines.append(f'  set_digital_out({self.andon_buzzer}, {str(buzzer)})')
+            if buzzer:
+                for _ in range(3):
+                    lines.append('  sleep(0.3)')
+                lines.append(f'  set_digital_out({self.andon_buzzer}, False)')
+        if not lines:
+            return  # all disabled, skip
+        script = 'def set_andon():\n' + '\n'.join(lines) + '\nend\nset_andon()\n'
+        self._send_urscript(script)
+
+    def _send_urscript(self, script):
+        """Send URScript directly to robot."""
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(2)
+            s.connect((self.robot_ip, self.urscript_port))
+            s.send(script.encode())
+            s.close()
+        except Exception as e:
+            self.get_logger().warn(f'URScript send failed: {e}')
+
+    # ================================================================
+    # Error reporting
+    # ================================================================
+    def _report_error(self, error_code, context=None):
+        """Report error to upload server. BLOCKS until operator responds.
+        Returns 'fixed' or 'abort'."""
+        self._set_state(STATE_ERROR)
+        self._set_andon(red=True, buzzer=True)
+
+        self.get_logger().error(f'ERROR: {error_code} — waiting for operator')
+
+        try:
+            import requests
+            r = requests.post(
+                f'{self.events_url}/api/events',
+                json={
+                    'error_code': error_code,
+                    'machine_id': socket.gethostname(),
+                    'pick_number': self.picks_completed + self.picks_failed,
+                    'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'context': context or {},
+                },
+                timeout=self.error_report_timeout_sec,
+            )
+            action = r.json().get('action', 'abort')
+        except Exception as e:
+            self.get_logger().error(f'Error reporting failed: {e} — treating as abort')
+            action = 'abort'
+
+        if action == 'fixed':
+            self.get_logger().info('Operator: FIXED — resuming')
+            self._set_andon(green=True)
+            return 'fixed'
+        else:
+            self.get_logger().info('Operator: ABORT — stopping')
+            self._call_wms_close_bin()
+            self._set_andon(red=True)
+            return 'abort'
+
+    def _call_wms_close_bin(self):
+        """Tell WMS to release the bin."""
+        if not self.wms_auth_token:
+            return
+        try:
+            import requests
+            requests.post(self.wms_close_bin_url,
+                         headers={'Authorization': f'Token {self.wms_auth_token}'},
+                         json=None, timeout=self.wms_close_bin_timeout_sec)
+            self.get_logger().info('WMS close_bin sent')
+        except Exception as e:
+            self.get_logger().error(f'WMS close_bin failed: {e}')
+
+    # ================================================================
+    # /pick service — main pick loop
+    # ================================================================
+    def _pick_callback(self, request, response):
+        if self._busy:
+            response.success = False
+            response.message = 'Already picking'
+            return response
+
+        self._busy = True
+        self._abort_flag.clear()
+        self.picks_completed = 0
+        self.picks_failed = 0
+
+        quantity = max(1, request.quantity)
+        sku = request.sku or ''
+        pick_origin = 'home'  # first pick is from home, 2nd+ from tote
+
+        self.get_logger().info(
+            f'=== PICK ORDER: {quantity}x {sku or "(no sku)"} ===')
+
+        try:
+            response.success, response.message = self._pick_loop(
+                quantity=quantity,
+                expected_width=request.expected_width,
+                expected_length=request.expected_length,
+                tolerance_pct=request.tolerance_pct,
+                units=request.units,
+                autobagger_mode=request.autobagger_mode,
+            )
+        except Exception as e:
+            self.get_logger().error(f'Pick loop exception: {e}')
+            response.success = False
+            response.message = str(e)
+        finally:
+            self._busy = False
+            self._set_state(STATE_IDLE)
+            self._set_andon(green=True)
+
+        return response
+
+    def _pick_loop(self, quantity, expected_width, expected_length,
+                   tolerance_pct, units, autobagger_mode):
+        """Run the pick cycle for N items. Returns (success, message)."""
+        pick_origin = 'home'
+        consecutive_fails = 0
+        i = 0
+
+        while i < quantity:
+            if self._abort_flag.is_set():
+                return False, 'reset during pick'
+
+            self.get_logger().info(f'--- Pick {i+1}/{quantity} ---')
+            self._set_andon(green=True)
+
+            # Wait for bin if required
+            if self.require_bin_present:
+                self._set_state(STATE_WAITING_BIN)
+                self.get_logger().info('Waiting for bin...')
+                timeout = time.monotonic() + self.bin_present_timeout_sec
+                while not self.bin_present:
+                    if self._abort_flag.is_set():
+                        return False, 'reset during bin wait'
+                    if time.monotonic() > timeout:
+                        return False, 'bin_present timeout'
+                    time.sleep(0.2)
+
+            # --- Detect ---
+            self._set_state(STATE_DETECTING)
+            ok, det, msg = self._call_best_pick(
+                expected_width, expected_length, tolerance_pct, units)
+            if not ok:
+                self.get_logger().warn(f'Detection failed: {msg}')
+                action = self._report_error('BIN_EMPTY', {'message': msg})
+                if action == 'abort':
+                    return False, f'Aborted after BIN_EMPTY at pick {i+1}'
+                consecutive_fails += 1
+                if self.max_consecutive_fails > 0 and consecutive_fails >= self.max_consecutive_fails:
+                    return False, f'Stopped: {consecutive_fails} consecutive failures'
+                continue
+
+            x = det.base_x + self.pick_offset_x
+            y = det.base_y + self.pick_offset_y
+            z = det.base_z + self.pick_offset_z
+
+            # Workspace bounds check
+            if not (self.ws_x_min <= x <= self.ws_x_max and
+                    self.ws_y_min <= y <= self.ws_y_max and
+                    self.ws_floor <= z <= self.ws_ceiling):
+                self.get_logger().warn(f'Target ({x:.3f},{y:.3f},{z:.3f}) out of bounds')
+                self.picks_failed += 1
+                consecutive_fails += 1
+                if self.max_consecutive_fails > 0 and consecutive_fails >= self.max_consecutive_fails:
+                    return False, f'Stopped: {consecutive_fails} consecutive failures'
+                continue
+
+            self.get_logger().info(
+                f'Target: ({x:.3f}, {y:.3f}, {z:.3f}) class={det.class_id}')
+
+            # --- Pick ---
+            self._set_state(STATE_PICKING)
+            if pick_origin == 'home':
+                ok, msg = self._call_move('/robot_arm_move_from_home_to_bin_pick',
+                                          x, y, z)
+            else:
+                ok, msg = self._call_move(
+                    '/robot_arm_move_from_tote_thru_home_to_pick_from_bin',
+                    x, y, z)
+            if not ok:
+                self.get_logger().error(f'Pick move failed: {msg}')
+                self.picks_failed += 1
+                consecutive_fails += 1
+                if self.max_consecutive_fails > 0 and consecutive_fails >= self.max_consecutive_fails:
+                    return False, f'Stopped: {consecutive_fails} consecutive failures'
+                pick_origin = 'home'
+                continue
+
+            # Grip check at bin
+            time.sleep(self.grip_check_delay_sec)
+            if not self._check_grip():
+                self._call_trigger('/robot_arm_move_from_bin_to_home_position')
+                ctx = {'stage': 'at_bin', 'class_id': det.class_id,
+                       'grip_quality': self.grip_quality}
+                action = self._report_error('DROP', ctx)
+                if action == 'abort':
+                    return False, f'Aborted after DROP at pick {i+1}'
+                consecutive_fails += 1
+                if self.max_consecutive_fails > 0 and consecutive_fails >= self.max_consecutive_fails:
+                    return False, f'Stopped: {consecutive_fails} consecutive failures'
+                pick_origin = 'home'
+                continue
+
+            # --- Transport ---
+            self._set_state(STATE_TRANSPORTING)
+            ok, msg = self._call_move('/robot_arm_move_from_bin_thru_home_to_tote',
+                                      x, y, z)
+            if not ok:
+                self.get_logger().error(f'Transport failed: {msg}')
+                self.picks_failed += 1
+                consecutive_fails += 1
+                if self.max_consecutive_fails > 0 and consecutive_fails >= self.max_consecutive_fails:
+                    return False, f'Stopped: {consecutive_fails} consecutive failures'
+                pick_origin = 'home'
+                continue
+
+            # Grip check after transit
+            if not self._check_grip():
+                ctx = {'stage': 'in_transit', 'class_id': det.class_id,
+                       'grip_quality': self.grip_quality}
+                action = self._report_error('DROP', ctx)
+                if action == 'abort':
+                    return False, f'Aborted after DROP in transit at pick {i+1}'
+                consecutive_fails += 1
+                if self.max_consecutive_fails > 0 and consecutive_fails >= self.max_consecutive_fails:
+                    return False, f'Stopped: {consecutive_fails} consecutive failures'
+                pick_origin = 'tote'
+                continue
+
+            # --- Drop ---
+            self._set_state(STATE_DROPPING)
+            self._call_trigger('/robot_arm_drop_item')
+            time.sleep(self.drop_delay_sec)
+            self._set_state(STATE_DROP_SUCCESS)
+
+            # --- Autobagger (last item only) ---
+            is_last = (i == quantity - 1)
+            if is_last and autobagger_mode:
+                self._set_state(STATE_BAGGING)
+                ok, msg = self._call_trigger('/robot_arm_cycle_autobagger',
+                                             timeout=60.0)
+                if not ok:
+                    action = self._report_error('AUTOBAGGER', {'message': msg})
+                    if action == 'abort':
+                        return False, f'Aborted after AUTOBAGGER error'
+                    # fixed — bagger is clear, continue
+
+            self.picks_completed += 1
+            consecutive_fails = 0
+            pick_origin = 'tote'
+            i += 1
+            self.get_logger().info(
+                f'=== PICK {self.picks_completed}/{quantity} OK ===')
+
+        # Move home after last pick
+        if pick_origin == 'tote':
+            self._call_trigger('/robot_arm_move_from_tote_to_home_position')
+        self._set_state(STATE_IDLE)
+
+        return True, f'Completed {self.picks_completed}/{quantity} picks'
+
+    # ================================================================
+    # /picker/reset — emergency recovery
+    # ================================================================
+    def _reset_callback(self, request, response):
+        self.get_logger().warn('=== RESET TO HOME ===')
+        self._abort_flag.set()
+        self._set_state(STATE_RESETTING)
+
+        rx, ry, rz = self.ori_rx, self.ori_ry, self.ori_rz
+        script = (
+            'def reset_to_home():\n'
+            f'  set_digital_out({self.vacuum_pin}, False)\n'
+            f'  write_output_integer_register({self.moving_reg}, 1)\n'
+            f'  write_output_integer_register({self.in_bin_reg}, 0)\n'
+            f'  movel(p[{self.safe_bin_x:.3f}, {self.safe_bin_y:.3f}, '
+            f'{self.safe_bin_z:.3f}, {rx}, {ry}, {rz}], a=0.3, v=0.2)\n'
+            f'  movel(p[{self.home_x:.3f}, {self.home_y:.3f}, '
+            f'{self.home_z:.3f}, {rx}, {ry}, {rz}], a=0.5, v=0.3)\n'
+            f'  write_output_integer_register({self.moving_reg}, 0)\n'
+            'end\n'
+            'reset_to_home()\n'
+        )
+        self._send_urscript(script)
+
+        # Wait for motion to finish (reset script takes ~5s)
+        time.sleep(6)
+
+        self._set_state(STATE_IDLE)
+        self._busy = False
+        self._abort_flag.clear()
+        self._set_andon(green=True)
+
+        response.success = True
+        response.message = 'Reset complete — robot at home'
+        self.get_logger().info('Reset complete')
+        return response
+
+    # ================================================================
+    # /picker/status
+    # ================================================================
+    def _status_callback(self, request, response):
+        with self._state_lock:
+            s = self._state
+        status = {
+            'state': STATE_NAMES.get(s, 'UNKNOWN'),
+            'state_num': s,
+            'busy': self._busy,
+            'picks_completed': self.picks_completed,
+            'picks_failed': self.picks_failed,
+            'bin_present': self.bin_present,
+            'robot_ready': self.robot_ready,
+            'robot_ok': self.robot_ok,
+            'grip_quality': self.grip_quality,
+        }
+        response.success = True
+        response.message = json.dumps(status)
+        return response
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = PickerNode()
+    executor = rclpy.executors.MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

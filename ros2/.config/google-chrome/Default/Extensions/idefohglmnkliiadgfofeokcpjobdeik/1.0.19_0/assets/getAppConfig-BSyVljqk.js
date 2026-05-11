@@ -1,0 +1,1 @@
+import{t as e}from"./sendMessage-CEp4NUjS.js";import{t}from"./browserExtensionConfig-BSnY2Ipy.js";async function n(){let n=await e(`GET_APP_CONFIG`);return n.success&&n.data?n.data:t}async function r(e){return(await n())[e]}export{r as t};

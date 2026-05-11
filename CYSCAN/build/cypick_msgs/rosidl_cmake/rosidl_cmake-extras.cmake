@@ -1,0 +1,4 @@
+# generated from rosidl_cmake/cmake/rosidl_cmake-extras.cmake.in
+
+set(cypick_msgs_IDL_FILES "msg/Detection.idl;msg/GripQuality.idl;msg/DetectionObservation.idl;msg/RobotServerObservation.idl;msg/BestPickObservation.idl;srv/DetectedObjects.idl;srv/BestPick.idl;srv/LineItem.idl;srv/MoveRobot.idl;srv/PrintAndPick.idl;srv/SetZPLData.idl")
+set(cypick_msgs_INTERFACE_FILES "msg/Detection.msg;msg/GripQuality.msg;msg/DetectionObservation.msg;msg/RobotServerObservation.msg;msg/BestPickObservation.msg;srv/DetectedObjects.srv;srv/DetectedObjects_Request.msg;srv/DetectedObjects_Response.msg;srv/BestPick.srv;srv/BestPick_Request.msg;srv/BestPick_Response.msg;srv/LineItem.srv;srv/LineItem_Request.msg;srv/LineItem_Response.msg;srv/MoveRobot.srv;srv/MoveRobot_Request.msg;srv/MoveRobot_Response.msg;srv/PrintAndPick.srv;srv/PrintAndPick_Request.msg;srv/PrintAndPick_Response.msg;srv/SetZPLData.srv;srv/SetZPLData_Request.msg;srv/SetZPLData_Response.msg")

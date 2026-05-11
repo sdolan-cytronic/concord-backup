@@ -1,0 +1,13 @@
+9
+^partitionKey=%28https%2Cgoogle.com%29
+https://www.googletagmanager.com/static/service_worker
+https://www.googletagmanager.com/static/service_worker/61k0/sw.js?origin=https%3A%2F%2Fwww.google.com
+false
+{8dfaf6d8-0765-4547-ba86-1fb8561f4d13}
+1
+1769451377987575
+1769451377988325
+1769451377959249
+0
+true
+#

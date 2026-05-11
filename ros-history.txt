@@ -1,0 +1,572 @@
+ros2@cypick-01-concord:~/cypick-cytronic$ history
+    1  cd ~/Downloads
+    2  sudo apt install ./google-chrome-stable_current_amd64.deb
+    3  cd ..
+    4  locale  # check for UTF-8
+    5  sudo apt update && sudo apt install locales
+    6  sudo locale-gen en_US en_US.UTF-8
+    7  sudo update-locale LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
+    8  export LANG=en_US.UTF-8
+    9  locale  # verify settings
+   10  sudo apt install software-properties-common
+   11  sudo add-apt-repository universe
+   12  sudo apt update && sudo apt install curl -y
+   13  export ROS_APT_SOURCE_VERSION=$(curl -s https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest | grep -F "tag_name" | awk -F\" '{print $4}')
+   14  curl -L -o /tmp/ros2-apt-source.deb "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.$(. /etc/os-release && echo ${UBUNTU_CODENAME:-${VERSION_CODENAME}})_all.deb"
+   15  sudo dpkg -i /tmp/ros2-apt-source.deb
+   16  sudo apt update
+   17  sudo apt upgrade
+   18  sudo apt install ros-humble-desktop
+   19  sudo apt install ros-dev-tools
+   20  source /opt/ros/humble/setup.bash
+   21  ros2 run demo_nodes_py listener
+   22  python -V
+   23  python3 -V
+   24  pip install ur_rtde
+   25  sudo apt install python3-pip
+   26  pip install ur_rtde
+   27  pip install inference-sdk
+   28  pip install opencv-python
+   29  sudo apt install openssh-server
+   30  sudo systemctl status ssh
+   31  sudo systemctl enable ssh
+   32  sudo systemctl start ssh
+   33  sudo ufw allow ssh
+   34  sudo apt install ros-<ROS_DISTRO>-rosbridge-server
+   35  sudo apt install ros-humble-rosbridge-server
+   36  sudo apt install ros-humble-realsense2-*
+   37  pip install opencv-python
+   38  pip install inference-sdk
+   39  pip install ur_rtde
+   40  cd Downloads/
+   41  curl -fsSL https://claude.ai/install.sh | bash
+   42  source /opt/ros/humble/setup.bash
+   43  ros2 run demo_nodes_cpp talker
+   44  claude
+   45  clear
+   46  claude
+   47  source /opt/ros/humble/setup.bash
+   48  ros2 run demo_nodes_cpp talker
+   49  cd Downloads/
+   50  ls
+   51  chmod +x prereq/install_ros_humble_setup.sh
+   52  sudo .install_ros_humble_setup.sh
+   53  chmod +x install_ros_humble_setup.sh
+   54  sudo .install_ros_humble_setup.sh
+   55  sudo ./install_ros_humble_setup.sh
+   56  ./install_ros_humble_setup.sh
+   57  chmod +x check_ros_install.sh
+   58  ./check_ros_install.sh
+   59  ros2 topic list
+   60  cd refactor/
+   61  source install/setup.bash
+   62  ros2 run tf2_ros static_transform_publisher --x -0.0445 --y -0.599 --z 0.758 --yaw -1.57079 --pitch 1.57079 --roll 3.14159 --frame-id base_link --child-frame-id camera_link
+   63  claude
+   64  realsense-viewer
+   65  cd refactor/
+   66  source install/setup.bash
+   67  rviz
+   68  rviz2
+   69  cd refactor/
+   70  source install/setup.bash
+   71  ros2 launch realsense2_camera rs_launch.py align_depth:=true align_depth.enable:=true
+   72  cd refactor/
+   73  source install/setup.bash
+   74  ros2 run cypick api_node
+   75  pip install Flask
+   76  ros2 run cypick api_node
+   77  cd refactor/
+   78  source install/setup.bash
+   79  ros2 run cypick line_item
+   80  cd refactor/
+   81  source install/setup.bash
+   82  ros2 run cypick system_monitor
+   83  ros2 run cypick robot_server
+   84  ros2 run cypick best_pick_server
+   85  ros2 launch cypick detection_server.launch.py
+   86  ros2
+   87  ros2 topic list
+   88  cd Downloads/
+   89  ls
+   90  cd ..
+   91  cd refactor/
+   92  ls
+   93  colcon build
+   94  source install/setup.bash
+   95  ros2 launch rosbridge_server rosbridge_websocket_launch.xml 
+   96  claude
+   97  ssh ros2@ 10.64.13.54  
+   98  ssh ros2@10.64.13.54  
+   99  ping alienwarwe
+  100  ping alienware
+  101  ping alienware.local
+  102  code
+  103  ros2 run tf2_ros static_transform_publisher --x -0.0445 --y -0.599 --z 0.758 --yaw -1.57079 --pitch 1.57079 --roll 3.14159 --frame-id base_link --child-frame-id camera_link
+  104  cd refactor/
+  105  ros2 run tf2_ros static_transform_publisher --x -0.0445 --y -0.599 --z 0.758 --yaw -1.57079 --pitch 1.57079 --roll 3.14159 --frame-id base_link --child-frame-id camera_link
+  106  cd refactor/
+  107  source install/setup.bash
+  108  ros2 launch realsense2_camera rs_launch.py align_depth:=true align_depth.enable:=true
+  109  realsense-viewer
+  110  rviz2
+  111  cd refactor/
+  112  rviz2
+  113  pip install "numpy<2
+  114  ros2 launch cypick detection_server.launch.py
+  115  colcon build
+  116  ros2 launch cypick detection_server.launch.py
+  117  cd refactor/
+  118  rm -rf build/ install/ log/
+  119  rviz
+  120  rviz2
+  121  ros2 launch cypick detection_server.launch.py
+  122  source install/setup.bash
+  123  ros2 launch cypick detection_server.launch.py
+  124  ping alienware
+  125  claude
+  126  sudo apt install tigervnc-viewer
+  127  claude
+  128  sudo ip addr flush dev enp171s0 && sudo ip addr add 192.168.203.10/24 dev enp171s0 && sudo ip link set enp171s0 up && ping -c 3 192.168.203.105
+  129  sudo ip addr flush dev eth0 && sudo ip addr add 192.168.203.10/24 dev eth0 && sudo ip link set eth0 up && ping -c 3 192.168.203.105
+  130  sudo ip addr flush dev eth0 && sudo ip addr add 192.168.203.10/24 dev eth1 && sudo ip link set eth0 up && ping -c 3 192.168.203.105
+  131  sudo ip addr flush dev eth1 && sudo ip addr add 192.168.203.10/24 dev eth1 && sudo ip link set eth0 up && ping -c 3 192.168.203.105
+  132  claude
+  133  ls
+  134  exit
+  135  ifconfig
+  136  ip
+  137  ip addr
+  138  ping 10.64.9.110
+  139  cat /home/ros2/label.zpl | nc -w 5 10.64.9.110 9100
+  140  cat /home/ros2/label.zpl | nc -w 5 10.64.9.110 9100
+  141  ping 10.64.9.110
+  142  cat /home/ros2/label.zpl | nc -w 5 10.64.9.110 9100
+  143  cat /home/ros2/label.zpl | nc -w 5 10.64.3.27 9100
+  144  ip addr
+  145  realsense-viewer
+  146  ping 192.168.203.105
+  147  claude
+  148  codex
+  149  ls
+  150  exit
+  151  grep -r "direction\|orientation\|y_dir\|base_frame\|transform" /opt/ros2 --include="*.yaml" --include="*.launch.py"     --include="*.urdf" --include="*.xacro" 2>/dev/null | head -50
+  152  python3 -c "
+  153    import socket, struct                                                                                                 
+  154    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)                                                                   s.settimeout(5)
+  155    s.connect(('192.168.203.105', 30011))
+  156    data = s.recv(4096)
+  157    s.close()
+  158    # Parse the base frame from the robot state
+  159    import subprocess
+  160    result = subprocess.run(['python3', '-c', '''
+  161    import xmlrpc.client
+  162    import socket
+  163    import struct
+  164    # Query dashboard for installation info
+  165    ds = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  166    ds.settimeout(5)
+  167    ds.connect((\"192.168.203.105\", 29999))
+  168    print(ds.recv(1024).decode())
+  169    ds.send(b\"get installation name\n\")
+  170    print(\"Installation:\", ds.recv(1024).decode().strip())
+  171    ds.close()
+  172    '''], capture_output=True, text=True)
+  173    print(result.stdout)
+  174    print(result.stderr)
+  175    "
+  176  clause
+  177  claude
+  178  ping alienware
+  179  ping alienware.local
+  180  ssh ashley@10.64.13.54
+  181  claude
+  182  codex
+  183  sudo snap install codex
+  184  codex
+  185  claude
+  186  claude
+  187  python3 /home/ros2/autobag/web/auto_pick.py
+  188  python3 /home/ros2/autobag/web/auto_pick.py 5
+  189  python3 /home/ros2/autobag/web/auto_pick.py 3
+  190  python3 /home/ros2/autobag/web/auto_pick.py 1
+  191  claude
+  192  ls
+  193  claude
+  194  exit
+  195  claude
+  196  claude
+  197  python3 autobag/web/auto_pick.py 1
+  198  ls
+  199  python3 auto_pick.py 1   
+  200  move robot to bin save
+  201  realsense-viewer
+  202  python3 auto_pick.py 1   
+  203  7
+  204  python3 auto_pick.py 7
+  205  python3 auto_pick.py 1
+  206  python3 auto_pick.py 2
+  207  hi
+  208  python3 auto_pick.py 2
+  209  python3 auto_pick.py 1
+  210  python3 auto_pick.py 14
+  211  python3 auto_pick.py 1
+  212  python3 auto_pick.py 5
+  213  python3 auto_pick.py 1
+  214  cd ..
+  215  ls
+  216  cd autobag/
+  217  ls
+  218  cd web
+  219  cd ..
+  220  claude
+  221  ls
+  222  claude
+  223  claude --resume 066683f9-cdf8-4a40-8463-c258b303745b
+  224  claude
+  225  cd autobag 
+  226  curl -X POST http://localhost:5000/api/line_item -H 'Content-Type: application/json' -d '{"sku":"TEST","quantity":1,"pick_current":1,"pick_total":1}'
+  227  cd web
+  228  auto_pick.py 1
+  229  ls
+  230  python3 auto_pick.py 1
+  231  ssh cypick-01-addison
+  232  ssh cypick-01-addison.lan
+  233  cd robocanvas/
+  234  ls
+  235  python3 auto_pick.py 1
+  236  cd  ..
+  237  claude
+  238  uname
+  239  name
+  240  ip a
+  241  hostname
+  242  ip a
+  243  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  244  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  245  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  246  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  247  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  248  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  249  ping 191.168.100.4
+  250  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  251  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  252  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  253  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  254  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  255  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  256  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  257  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  258  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  259  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  260  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  261  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  262  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  263  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  264  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  265  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  266  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  267  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  268  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  269  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  270  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  271  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  272  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  273  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  274  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  275  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  276  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  277  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  278  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  279  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  280  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  281  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  282  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  283  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  284  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  285  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  286  curl -X POST http://localhost:5000/api/line_item   -H 'Content-Type: application/json'   -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'
+  287  ls
+  288  ls log
+  289  ls log/latest
+  290  cat log/latest
+  291  cd log
+  292  tail latest
+  293  ls
+  294  cd latest
+  295  ls
+  296  tail events.log 
+  297  ls
+  298  cat logger_all.log 
+  299  journalctl 
+  300  ls
+  301  cd ../
+  302  ls
+  303  cd ../
+  304  ls
+  305  ls cypick-cytronic/
+  306  ls
+  307  cd cypick-cytronic/
+  308  ls
+  309  cat cypick.sh 
+  310  ps aux 
+  311  ps aux | grep python
+  312  history
+

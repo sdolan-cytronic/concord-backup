@@ -1,0 +1,13 @@
+[Unit]
+Description=Intel RealSense capture
+After=network.target
+
+[Service]
+Type=simple
+User=ros2
+ExecStart=/home/ros2/intel/intel --upload-url http://localhost:9091/api/upload --serial /dev/arduino_opta --machine-id %H
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

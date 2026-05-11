@@ -1,0 +1,6 @@
+{"timestamp":45685,"category":"nimbus_events","name":"enrollment","extra":{"experiment":"product-insight-telemetry-via-server-knobs-rollout-release","branch":"control-rollout","experiment_type":"rollout","glean_timestamp":"1769451324139"}}
+{"timestamp":45701,"category":"nimbus_events","name":"enrollment","extra":{"experiment":"address-autofill-desktop-pref-release-rollout","experiment_type":"rollout","glean_timestamp":"1769451324155","branch":"enable-address-autofill"}}
+{"timestamp":45704,"category":"nimbus_events","name":"enrollment","extra":{"glean_timestamp":"1769451324158","branch":"control","experiment":"encrypted-client-hello-fallback-mechanism","experiment_type":"rollout"}}
+{"timestamp":45707,"category":"nimbus_events","name":"enrollment","extra":{"experiment":"fx-accounts-ping-release-rollout-2","experiment_type":"rollout","branch":"control","glean_timestamp":"1769451324161"}}
+{"timestamp":45764,"category":"nimbus_events","name":"enrollment","extra":{"branch":"rollout-branch","experiment":"pin-frequently-used-websites-en-promo-rollout-no-min-version","experiment_type":"rollout","glean_timestamp":"1769451324218"}}
+{"timestamp":45816,"category":"nimbus_events","name":"enrollment","extra":{"branch":"delivery","glean_timestamp":"1769451324270","experiment":"long-term-holdback-2026-growth-desktop","experiment_type":"nimbus"}}

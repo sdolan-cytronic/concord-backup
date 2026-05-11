@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Llama 3B
+Exec=gnome-terminal -- ollama run llama3.2:3b
+Terminal=false
+Type=Application
+Icon=utilities-terminal

@@ -1,0 +1,22 @@
+---
+name: Parameter live-update policy
+description: Which robot_server params should/shouldn't be live-updatable — user correction on robot_ip and approach_height etc.
+type: feedback
+originSessionId: 265f4a85-2f08-44d9-8def-4285a87f0a9a
+---
+network.robot_ip should NOT be live-updatable — it's a startup-only setting, changing it at runtime would break the active socket.
+
+These robot_motion params SHOULD be live-updatable (user wants to tune while running):
+- approach_height
+- pick_suction_on_get_grip_delay_time
+- drop_suction_off_delay_time
+- drop_height
+- suction_sensor_enabled
+
+These are fine as startup-only (infrastructure, not tuning):
+- socket_timeout
+- reconnect_wait_timeout
+- connection_check_rate_hz
+
+**Why:** User wants to be able to tune pick behavior (approach, grip delay, drop timing) at runtime without restarting nodes, but infrastructure settings like IP and socket config are set-once.
+**How to apply:** When adding parameters to live-update callbacks, include motion-tuning params but exclude network/infrastructure params.

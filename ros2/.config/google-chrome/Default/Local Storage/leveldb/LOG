@@ -1,0 +1,15 @@
+2026/04/16-13:48:30.532 5 Reusing MANIFEST /home/ros2/.config/google-chrome/Default/Local Storage/leveldb/MANIFEST-000001
+2026/04/16-13:48:30.537 5 Recovering log #2056
+2026/04/16-13:48:30.537 5 Reusing old log /home/ros2/.config/google-chrome/Default/Local Storage/leveldb/002056.log 
+2026/04/28-13:44:48.690 7 Level-0 table #2060: started
+2026/04/28-13:44:48.698 7 Level-0 table #2060: 44777 bytes OK
+2026/04/28-13:44:48.703 7 Delete type=0 #2056
+2026/04/28-13:44:48.704 7 Compacting 4@0 + 1@1 files
+2026/04/28-13:44:48.714 7 Generated table #2061@0: 985 keys, 264053 bytes
+2026/04/28-13:44:48.714 7 Compacted 4@0 + 1@1 files => 264053 bytes
+2026/04/28-13:44:48.717 7 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/04/28-13:44:48.719 7 Delete type=2 #2055
+2026/04/28-13:44:48.719 7 Delete type=2 #2060
+2026/04/28-13:44:48.719 7 Delete type=2 #2057
+2026/04/28-13:44:48.719 7 Delete type=2 #2053
+2026/04/28-13:44:48.719 7 Delete type=2 #2051

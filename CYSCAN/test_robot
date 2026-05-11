@@ -1,0 +1,2 @@
+sudo ip addr flush dev eth0 && sudo ip addr add 192.168.203.10/24 dev eth0 && sudo ip link set eth0 up && ping -c 3 192.168.203.105
+

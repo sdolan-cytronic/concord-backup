@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Unit tests for best_pick_server safety and dimension logic.
+
+Uses a mock BestPickServer with injected config to avoid needing a live ROS2
+runtime, detection service, or actual robot.
+"""
+import pytest
+import sys
+import os
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+# Import the actual class -- cypick_msgs must be built first
+from cypick.best_pick_server import BestPickServer
+
+
+# ---------------------------------------------------------------------------
+# Lightweight stand-in that carries the same attributes as a BestPickServer
+# but skips Node.__init__, service/client creation, and config-file I/O.
+# ---------------------------------------------------------------------------
+class FakeBestPickServer:
+    """Mimics BestPickServer with config injected directly."""
+
+    def __init__(self, workspace=None):
+        ws = workspace or {}
+
+        self.config = {
+            'x_min_limit': ws.get('x_min_limit', -0.266),
+            'x_max_limit': ws.get('x_max_limit', 0.268),
+            'y_min_limit': ws.get('y_min_limit', 0.412),
+            'y_max_limit': ws.get('y_max_limit', 0.730),
+            'floor': ws.get('floor', -0.266),
+            'ceiling': ws.get('ceiling', 1.90),
+            'end_effector_width': ws.get('end_effector_width', 0.050),
+        }
+
+        self.expected_width = 0.0
+        self.expected_length = 0.0
+        self.tolerance_pct = 0.0
+        self.units = ''
+
+    # Bind the real methods from BestPickServer (unbound -> becomes bound on instances)
+    safety_check = BestPickServer.safety_check
+    safety_check_reason = BestPickServer.safety_check_reason
+    dimension_check = BestPickServer.dimension_check
+    dimension_check_reason = BestPickServer.dimension_check_reason
+
+
+def _det(base_x=0.0, base_y=0.55, base_z=0.05,
+         physical_width=0.10, physical_height=0.08,
+         confidence=0.9):
+    """Create a lightweight Detection-like object."""
+    return SimpleNamespace(
+        base_x=base_x, base_y=base_y, base_z=base_z,
+        physical_width=physical_width, physical_height=physical_height,
+        confidence=confidence,
+    )
+
+
+# ===================== Safety check =======================================
+
+class TestSafetyCheck:
+    @pytest.fixture
+    def server(self):
+        return FakeBestPickServer()
+
+    def test_center_of_workspace_is_safe(self, server):
+        assert server.safety_check(0.0, 0.55, 0.1) is True
+
+    def test_below_floor_fails(self, server):
+        assert server.safety_check(0.0, 0.55, -0.3) is False
+
+    def test_above_ceiling_fails(self, server):
+        assert server.safety_check(0.0, 0.55, 2.0) is False
+
+    def test_x_too_high_fails(self, server):
+        # x + end_effector_width/2 > x_max_limit
+        assert server.safety_check(0.268, 0.55, 0.1) is False
+
+    def test_x_too_low_fails(self, server):
+        assert server.safety_check(-0.266, 0.55, 0.1) is False
+
+    def test_y_too_high_fails(self, server):
+        assert server.safety_check(0.0, 0.730, 0.1) is False
+
+    def test_y_too_low_fails(self, server):
+        assert server.safety_check(0.0, 0.412, 0.1) is False
+
+    def test_exactly_at_floor_is_safe(self, server):
+        """z == floor should NOT fail (only z < floor fails)."""
+        assert server.safety_check(0.0, 0.55, -0.266) is True
+
+    def test_custom_effector_width(self):
+        srv = FakeBestPickServer(workspace={'end_effector_width': 0.100})
+        # x=0.220 + 0.050 = 0.270 > 0.268 -> fail
+        assert srv.safety_check(0.220, 0.55, 0.1) is False
+        # x=0.200 + 0.050 = 0.250 < 0.268 -> pass
+        assert srv.safety_check(0.200, 0.55, 0.1) is True
+
+    def test_safety_check_reason_returns_none_when_safe(self, server):
+        assert server.safety_check_reason(0.0, 0.55, 0.1) is None
+
+    def test_safety_check_reason_returns_string_when_unsafe(self, server):
+        reason = server.safety_check_reason(0.0, 0.55, -0.3)
+        assert isinstance(reason, str)
+        assert 'floor' in reason.lower() or 'Z' in reason
+
+
+# ===================== Dimension check ====================================
+
+class TestDimensionCheck:
+    @pytest.fixture
+    def server(self):
+        return FakeBestPickServer()
+
+    def test_gate_disabled_always_passes(self, server):
+        server.expected_width = 0.0
+        server.units = ''
+        assert server.dimension_check(_det()) is True
+
+    def test_mm_units_matching(self, server):
+        server.expected_width = 100.0   # 100mm = 0.1m
+        server.expected_length = 80.0   # 80mm = 0.08m
+        server.tolerance_pct = 10.0
+        server.units = 'mm'
+        det = _det(physical_width=0.10, physical_height=0.08)
+        assert server.dimension_check(det) is True
+
+    def test_mm_units_too_large_fails(self, server):
+        server.expected_width = 100.0
+        server.expected_length = 80.0
+        server.tolerance_pct = 5.0
+        server.units = 'mm'
+        det = _det(physical_width=0.20, physical_height=0.08)  # 200mm vs expected 100mm
+        assert server.dimension_check(det) is False
+
+    def test_inches_units(self, server):
+        server.expected_width = 4.0     # 4in = 0.1016m
+        server.expected_length = 3.0    # 3in = 0.0762m
+        server.tolerance_pct = 10.0
+        server.units = 'in'
+        det = _det(physical_width=0.10, physical_height=0.076)
+        assert server.dimension_check(det) is True
+
+    def test_meters_units(self, server):
+        server.expected_width = 0.10
+        server.expected_length = 0.08
+        server.tolerance_pct = 10.0
+        server.units = 'm'
+        det = _det(physical_width=0.10, physical_height=0.08)
+        assert server.dimension_check(det) is True
+
+    def test_rotation_invariant(self, server):
+        """Physical w/h swapped vs expected should still pass."""
+        server.expected_width = 100.0
+        server.expected_length = 50.0
+        server.tolerance_pct = 10.0
+        server.units = 'mm'
+        det = _det(physical_width=0.050, physical_height=0.100)  # swapped
+        assert server.dimension_check(det) is True
+
+    def test_invalid_units_skips_gate(self, server):
+        server.expected_width = 100.0
+        server.expected_length = 80.0
+        server.units = 'furlongs'
+        assert server.dimension_check(_det()) is True
+
+    def test_dimension_check_reason_returns_none_when_ok(self, server):
+        server.expected_width = 100.0
+        server.expected_length = 80.0
+        server.tolerance_pct = 10.0
+        server.units = 'mm'
+        det = _det(physical_width=0.10, physical_height=0.08)
+        assert server.dimension_check_reason(det) is None
+
+    def test_dimension_check_reason_returns_string_when_bad(self, server):
+        server.expected_width = 100.0
+        server.expected_length = 80.0
+        server.tolerance_pct = 5.0
+        server.units = 'mm'
+        det = _det(physical_width=0.20, physical_height=0.08)
+        reason = server.dimension_check_reason(det)
+        assert isinstance(reason, str)
+        assert 'size' in reason.lower() or 'expected' in reason.lower()

@@ -1,0 +1,53 @@
+{
+   "action": {
+      "default_icon": {
+         "34": "public/icon-34.png"
+      },
+      "default_popup": "src/popup/index.html"
+   },
+   "background": {
+      "service_worker": "service-worker-loader.js",
+      "type": "module"
+   },
+   "content_scripts": [ {
+      "all_frames": true,
+      "exclude_matches": [ "https://ramp.com/*", "https://*.ramp.com/*" ],
+      "js": [ "assets/contentScript.ts-loader-C6A3_zTk.js" ],
+      "matches": [ "\u003Call_urls>" ],
+      "run_at": "document_start"
+   }, {
+      "all_frames": true,
+      "js": [ "assets/cardIframeScraper.ts-loader-CYx3nVDz.js" ],
+      "matches": [ "https://*.stripe.com/*", "https://js.stripe.com/*", "https://api.stripe.com/*", "https://widgets.marqeta.com/*" ],
+      "run_at": "document_start"
+   } ],
+   "externally_connectable": {
+      "matches": [ "https://*.ramp.com/*" ]
+   },
+   "host_permissions": [ "\u003Call_urls>" ],
+   "icons": {
+      "128": "public/icon-128.png",
+      "34": "public/icon-34.png"
+   },
+   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzf0g4gqQU4aguBfxteOkK/LTjZo6RTpGl72szTapKI0sKcVaWNHWZ4UBqOqjjMZN9m3pAUgZrq6cO9jttazNh/piE4lF49xOzOllq6QCnigPb/5fp2MhUNWZJzjwln8Wyd4lhtX4hQP57KwvJU+YR8OlZKZazIKvw84kE7yJN6Eb4psW/ssQnKK2FjBgzAbDzRxk3XbnPHQNjadbIfb0dEqJuTMnnIVlpweQ7PKWLF7mcoX0r5+BrXw5BmYmvUyfWVaZ9kFpBHY3ZsKjZaNIaVg+iwCoycWlD4U1igCl0wOFTFVULaQuDOI+3jtcMuHqFQ56nuEFh2vBeg0HCOREHQIDAQAB",
+   "manifest_version": 3,
+   "name": "Ramp for Chrome",
+   "options_page": "src/options/index.html",
+   "permissions": [ "storage", "tabs", "activeTab", "webNavigation", "webRequest", "offscreen", "alarms", "scripting" ],
+   "update_url": "https://clients2.google.com/service/update2/crx",
+   "version": "1.0.19",
+   "version_name": "1.0.19",
+   "web_accessible_resources": [ {
+      "matches": [ "https://*/*" ],
+      "resources": [ "src/onboarding/index.html", "src/offscreen/index.html", "src/receiptWindow/index.html", "src/autoCaptureOnboarding/index.html" ],
+      "use_dynamic_url": false
+   }, {
+      "matches": [ "\u003Call_urls>" ],
+      "resources": [ "assets/sprite-CfXLksUH.png", "assets/react-Bajhj5dR.js", "assets/segmentTrack-pNMeys8c.js", "assets/RyuBreak-BT2UuBal.js", "assets/emotion-is-prop-valid.esm-C42dJWWm.js", "assets/RyuProvider-B-AKwkiG.js", "assets/RyuFlexStack-Cok-4aGx.js", "assets/client-SziltE43.js", "assets/react-dom-CE97r3rq.js", "assets/jsx-runtime-QgZyJbn2.js", "assets/getAppConfig-BSyVljqk.js", "assets/logger-xTt4DNC0.js", "assets/browserExtensionConfig-BSnY2Ipy.js", "assets/merchants-BOSCFub9.js", "assets/sendMessage-CEp4NUjS.js", "assets/motion-vG83vaJu.js", "assets/RyuErrorDebugModal-D5_0deNh.js", "assets/motion-tl8nT32H.js", "assets/FeatureFlagsContext-CTsChN9v.js", "assets/contentScript.ts-DnYVXFpA.js" ],
+      "use_dynamic_url": false
+   }, {
+      "matches": [ "https://*.stripe.com/*", "https://api.stripe.com/*", "https://js.stripe.com/*", "https://widgets.marqeta.com/*" ],
+      "resources": [ "assets/react-Bajhj5dR.js", "assets/getAppConfig-BSyVljqk.js", "assets/logger-xTt4DNC0.js", "assets/browserExtensionConfig-BSnY2Ipy.js", "assets/sendMessage-CEp4NUjS.js", "assets/cardIframeScraper.ts-D5TK3hPs.js" ],
+      "use_dynamic_url": false
+   } ]
+}

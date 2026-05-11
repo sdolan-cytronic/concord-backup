@@ -1,0 +1,33 @@
+// generated from rosidl_adapter/resource/srv.idl.em
+// with input from cypick_msgs/srv/BestPick.srv
+// generated code does not contain a copyright notice
+
+#include "cypick_msgs/msg/Detection.idl"
+
+module cypick_msgs {
+  module srv {
+    @verbatim (language="comment", text=
+      "--- Request ---" "\n"
+      "Pass ALL of these with valid values to enable the gate, or pass none/<=0/invalid units to disable.")
+    struct BestPick_Request {
+      float expected_width;
+
+      float expected_length;
+
+      float tolerance_pct;
+
+      @verbatim (language="comment", text=
+        "\"mm\", \"in\", or \"m\"")
+      string units;
+    };
+    @verbatim (language="comment", text=
+      "--- Response ---")
+    struct BestPick_Response {
+      boolean success;
+
+      string message;
+
+      cypick_msgs::msg::Detection detection;
+    };
+  };
+};

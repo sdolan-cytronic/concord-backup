@@ -1,0 +1,133 @@
+#include "camera.h"
+#include "serial.h"
+#include "uploader.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <csignal>
+#include <unistd.h>
+#include <atomic>
+
+static std::atomic<bool> g_running{true};
+static void on_signal(int) { g_running = false; }
+
+static void usage() {
+    fprintf(stderr,
+        "Usage: intel [options]\n"
+        "  --upload-url URL    Upload server (default: http://localhost:9091/api/upload)\n"
+        "  --serial PORT       Opta serial port (default: /dev/arduino_opta)\n"
+        "  --baud RATE         Serial baud rate (default: 115200)\n"
+        "  --machine-id ID     Machine identifier (default: hostname)\n"
+        "  --timeout SEC       Upload timeout (default: 10)\n"
+        "  --no-serial         Run without serial (capture on timer)\n"
+        "  --interval SEC      Timer interval when --no-serial (default: 5)\n"
+    );
+}
+
+int main(int argc, char **argv) {
+    std::string upload_url = "http://localhost:9091/api/upload";
+    std::string serial_port = "/dev/arduino_opta";
+    int baud = 115200;
+    std::string machine_id;
+    int timeout = 10;
+    bool use_serial = true;
+    int interval = 5;
+
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--upload-url") && i + 1 < argc) upload_url = argv[++i];
+        else if (!strcmp(argv[i], "--serial") && i + 1 < argc) serial_port = argv[++i];
+        else if (!strcmp(argv[i], "--baud") && i + 1 < argc) baud = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--machine-id") && i + 1 < argc) machine_id = argv[++i];
+        else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--no-serial")) use_serial = false;
+        else if (!strcmp(argv[i], "--interval") && i + 1 < argc) interval = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--help")) { usage(); return 0; }
+    }
+
+    if (machine_id.empty()) {
+        char buf[256];
+        gethostname(buf, sizeof(buf));
+        machine_id = buf;
+    }
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    printf("intel — capture & upload\n");
+    printf("  upload:  %s\n", upload_url.c_str());
+    printf("  serial:  %s\n", use_serial ? serial_port.c_str() : "(disabled)");
+    printf("  machine: %s\n", machine_id.c_str());
+
+    Camera cam;
+    if (!cam.start()) {
+        fprintf(stderr, "Failed to start camera\n");
+        return 1;
+    }
+    printf("Camera started\n");
+
+    SerialMonitor *serial = nullptr;
+    if (use_serial) {
+        serial = new SerialMonitor(serial_port, baud);
+        serial->start();
+    }
+
+    Uploader uploader(upload_url, timeout);
+    int captures = 0;
+    int failures = 0;
+
+    // Startup capture
+    {
+        CaptureFrame frame;
+        printf("Startup capture...\n");
+        if (cam.capture(frame)) {
+            if (uploader.upload(frame, machine_id, "startup")) {
+                printf("  Startup image uploaded\n");
+                captures++;
+            } else {
+                fprintf(stderr, "  Startup upload failed\n");
+                failures++;
+            }
+        } else {
+            fprintf(stderr, "  Startup capture failed\n");
+        }
+    }
+
+    while (g_running) {
+        bool trigger = false;
+
+        if (use_serial) {
+            if (serial->rising_edge()) trigger = true;
+            else { usleep(50000); continue; }
+        } else {
+            sleep(interval);
+            if (!g_running) break;
+            trigger = true;
+        }
+
+        if (!trigger) continue;
+
+        CaptureFrame frame;
+        if (!cam.capture(frame)) {
+            fprintf(stderr, "Capture failed\n");
+            failures++;
+            continue;
+        }
+
+        printf("Captured %dx%d — uploading...\n",
+               frame.color.cols, frame.color.rows);
+
+        if (uploader.upload(frame, machine_id)) {
+            captures++;
+            printf("  OK (%d total)\n", captures);
+        } else {
+            failures++;
+            printf("  FAILED (%d failures)\n", failures);
+        }
+    }
+
+    printf("\nShutting down — %d captures, %d failures\n", captures, failures);
+    if (serial) { serial->stop(); delete serial; }
+    cam.stop();
+    return 0;
+}

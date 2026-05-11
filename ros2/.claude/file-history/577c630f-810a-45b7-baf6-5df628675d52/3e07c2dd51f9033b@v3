@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""
+Continuous pick-and-place exercise node.
+
+Based on line_item_v2.py but stripped of API/WMS/autobagger dependencies.
+Continuously cycles: detect → pick from bin → move to drop point → drop → repeat.
+Only requires bin_present to operate.  Controlled via ROS services /exercise/start
+and /exercise/stop (stop finishes current cycle then homes).
+
+Publishes stats on /exercise/stats (JSON string) for the dashboard.
+"""
+
+import time
+import json
+import os
+from enum import Enum, auto
+from pathlib import Path
+
+import rclpy
+from rclpy.node import Node
+
+from std_msgs.msg import Bool, String, Int32
+from std_srvs.srv import Trigger
+from geometry_msgs.msg import PoseStamped
+from cypick_msgs.srv import MoveRobot, BestPick
+from cypick_msgs.msg import GripQuality
+
+
+class Phase(Enum):
+    OFFLINE = auto()
+    IDLE = auto()           # waiting for start command
+    WAIT_BIN = auto()       # started, waiting for bin
+    DETECTING = auto()
+    WAIT_ROBOT_IDLE = auto()
+    WAIT_MOTION_START = auto()
+    WAIT_MOTION_STOP = auto()
+    WAIT_GRIP = auto()
+    WAIT_VACUUM_OFF = auto()
+    STOPPING = auto()       # finishing current cycle
+
+
+class Motion(Enum):
+    PICK_FROM_HOME = auto()
+    PICK_FROM_DROP = auto()
+    MOVE_TO_DROP = auto()
+    MOVE_HOME_RETRY = auto()
+    MOVE_HOME_STOP = auto()
+
+
+class VacuumResult(Enum):
+    FAILED_PICK = auto()
+    FAILED_DELIVERY = auto()
+    SUCCESS = auto()
+
+
+class ExerciseNode(Node):
+    def __init__(self):
+        super().__init__('exercise_node')
+        self.get_logger().info('Exercise node starting')
+
+        # --- parameters (reuse line_item defaults) ---
+        def _p(name, default):
+            self.declare_parameter(name, default)
+            return self.get_parameter(name).value
+
+        self.ONLINE_TIMEOUT   = _p('line_item.online_timeout_secs', 2)
+        self.BIN_TIMEOUT      = _p('line_item.bin_timeout_secs', 1)
+        self.ROBOT_MSG_TIMEOUT = _p('line_item.robot_msg_timeout_secs', 2)
+        self.GRIP_DELAY       = _p('robot_motion.pick_suction_on_get_grip_delay_time', 0.2)
+        self.DROP_DELAY       = _p('robot_motion.drop_suction_off_delay_time', 0.1)
+        self.SUCTION_ENABLED  = _p('robot_motion.suction_sensor_enabled', True)
+        self.RATE_HZ          = _p('line_item.state_machine_rate_hz', 10.0)
+
+        # --- subscriptions ---
+        now = time.monotonic()
+        self.create_subscription(Bool, '/system_monitor_connected', self._cb_sys, 10)
+        self.system_monitor_connected = False; self.system_monitor_connected_t = now
+        self.create_subscription(Bool, '/robot_ready', self._cb_rdy, 10)
+        self.robot_ready = False; self.robot_ready_t = now
+        self.create_subscription(Bool, '/robot_ok_for_command', self._cb_ok, 10)
+        self.robot_ok_for_command = False; self.robot_ok_for_command_t = now
+        self.create_subscription(Bool, '/bin_present', self._cb_bin, 10)
+        self.bin_present = False; self.bin_present_t = now
+        self.create_subscription(Bool, '/robot_moving', self._cb_mov, 10)
+        self.robot_moving = True; self.robot_moving_t = now
+        self.create_subscription(Bool, '/vacuum_on', self._cb_vac, 10)
+        self.vacuum_on = False
+        self.create_subscription(GripQuality, '/suction_grasp_quality', self._cb_grip, 10)
+        self.suction_grasp_quality = GripQuality.NO_GRIP
+
+        # --- publishers ---
+        self.pub_stats = self.create_publisher(String, '/exercise/stats', 10)
+        self.pub_state = self.create_publisher(String, '/exercise/state', 10)
+
+        # --- services (start / stop) ---
+        self.create_service(Trigger, '/exercise/start', self._srv_start)
+        self.create_service(Trigger, '/exercise/stop', self._srv_stop)
+        self.create_service(Trigger, '/exercise/reset_stats', self._srv_reset)
+        self.create_service(Trigger, '/exercise/single_pick', self._srv_single_pick)
+
+        # --- state ---
+        self.phase = Phase.OFFLINE
+        self.pick_origin = 'home'
+        self.pending_motion = None
+        self.pending_vacuum = None
+        self.delay_start = 0.0
+        self.target_pose = None
+        self.running = False          # user wants exercise running
+        self.stop_requested = False   # user wants to stop after current cycle
+
+        # --- stats (persisted to disk) ---
+        self.STATS_FILE = Path(os.path.expanduser('~/.cypick_exercise_stats.json'))
+        self.successful_picks = 0
+        self.failed_picks = 0
+        self.run_start_time = None    # when current run started (monotonic)
+        self.cumulative_run_secs = 0.0  # accumulated from previous start/stop
+        self.pick_cycle_start = 0.0
+        self.pick_times = []          # list of individual pick durations
+        self._load_stats()
+
+        # --- timer ---
+        self.timer = self.create_timer(1.0 / self.RATE_HZ, self._tick)
+        self.get_logger().info(f'Exercise node ready at {self.RATE_HZ} Hz')
+
+    # ---- persistence ----
+    def _load_stats(self):
+        try:
+            if self.STATS_FILE.exists():
+                data = json.loads(self.STATS_FILE.read_text())
+                self.successful_picks = data.get('successful_picks', 0)
+                self.failed_picks = data.get('failed_picks', 0)
+                self.cumulative_run_secs = data.get('run_time_secs', 0.0)
+                self.pick_times = data.get('pick_times', [])
+                self.get_logger().info(
+                    f'Loaded stats: {self.successful_picks} picks, '
+                    f'{self.cumulative_run_secs:.0f}s run time')
+        except Exception as e:
+            self.get_logger().warn(f'Could not load stats: {e}')
+
+    def _save_stats(self):
+        try:
+            data = {
+                'successful_picks': self.successful_picks,
+                'failed_picks': self.failed_picks,
+                'run_time_secs': round(self._active_run_secs(), 1),
+                'pick_times': self.pick_times[-500:],  # keep last 500
+            }
+            self.STATS_FILE.write_text(json.dumps(data))
+        except Exception as e:
+            self.get_logger().warn(f'Could not save stats: {e}')
+
+    # ---- subscription callbacks ----
+    def _cb_sys(self, msg):  self.system_monitor_connected = msg.data; self.system_monitor_connected_t = time.monotonic()
+    def _cb_rdy(self, msg):  self.robot_ready = msg.data; self.robot_ready_t = time.monotonic()
+    def _cb_ok(self, msg):   self.robot_ok_for_command = msg.data; self.robot_ok_for_command_t = time.monotonic()
+    def _cb_bin(self, msg):  self.bin_present = msg.data; self.bin_present_t = time.monotonic()
+    def _cb_mov(self, msg):  self.robot_moving = msg.data; self.robot_moving_t = time.monotonic()
+    def _cb_vac(self, msg):  self.vacuum_on = msg.data
+    def _cb_grip(self, msg): self.suction_grasp_quality = msg.quality
+
+    # ---- service callbacks ----
+    def _srv_start(self, req, resp):
+        if self.running:
+            resp.success = False; resp.message = 'Already running'
+            return resp
+        self.running = True
+        self.stop_requested = False
+        # stats accumulate across start/stop — don't reset
+        self.run_start_time = time.monotonic()
+        self.pick_origin = 'home'
+        self.phase = Phase.WAIT_BIN if self._robot_online(time.monotonic()) else Phase.OFFLINE
+        self.get_logger().info('=== EXERCISE STARTED ===')
+        resp.success = True; resp.message = 'Exercise started'
+        return resp
+
+    def _srv_stop(self, req, resp):
+        if not self.running:
+            resp.success = False; resp.message = 'Not running'
+            return resp
+        self.stop_requested = True
+        self.get_logger().info('=== STOP REQUESTED — will finish current cycle ===')
+        resp.success = True; resp.message = 'Stop requested, finishing current cycle'
+        return resp
+
+    def _srv_reset(self, req, resp):
+        if self.running:
+            resp.success = False; resp.message = 'Stop exercise before resetting'
+            return resp
+        self.successful_picks = 0
+        self.failed_picks = 0
+        self.cumulative_run_secs = 0.0
+        self.pick_times = []
+        self._save_stats()
+        self.get_logger().info('=== STATS RESET ===')
+        resp.success = True; resp.message = 'Stats reset'
+        return resp
+
+    def _srv_single_pick(self, req, resp):
+        if self.running:
+            resp.success = False; resp.message = 'Already running'
+            return resp
+        self.running = True
+        self.stop_requested = True  # will stop after first completed cycle
+        self.run_start_time = time.monotonic()
+        self.pick_origin = 'home'
+        self.phase = Phase.WAIT_BIN if self._robot_online(time.monotonic()) else Phase.OFFLINE
+        self.get_logger().info('=== SINGLE PICK STARTED ===')
+        resp.success = True; resp.message = 'Single pick started'
+        return resp
+
+    # ---- helpers ----
+    def _robot_online(self, now):
+        return (
+            self.system_monitor_connected and (now - self.system_monitor_connected_t < self.ONLINE_TIMEOUT)
+            and self.robot_ready and (now - self.robot_ready_t < self.ONLINE_TIMEOUT)
+            and self.robot_ok_for_command and (now - self.robot_ok_for_command_t < self.ONLINE_TIMEOUT)
+        )
+
+    def _bin_ok(self, now):
+        return self.bin_present and (now - self.bin_present_t < self.BIN_TIMEOUT)
+
+    def _robot_stopped(self, now):
+        return (not self.robot_moving) and (now - self.robot_moving_t < self.ROBOT_MSG_TIMEOUT)
+
+    def _robot_started(self, now):
+        return self.robot_moving and (now - self.robot_moving_t < self.ROBOT_MSG_TIMEOUT)
+
+    def _grip_ok(self):
+        if not self.SUCTION_ENABLED:
+            return True
+        return self.suction_grasp_quality in (GripQuality.GOOD_GRIP, GripQuality.PARTIAL_GRIP)
+
+    def _active_run_secs(self):
+        if self.run_start_time is None:
+            return self.cumulative_run_secs
+        return self.cumulative_run_secs + (time.monotonic() - self.run_start_time)
+
+    def _mean_pick_time(self):
+        if not self.pick_times:
+            return 0.0
+        return sum(self.pick_times) / len(self.pick_times)
+
+    def _finish_stop(self):
+        """Complete the stop: accumulate run time, go idle, persist."""
+        if self.run_start_time is not None:
+            self.cumulative_run_secs += time.monotonic() - self.run_start_time
+            self.run_start_time = None
+        self.running = False
+        self.stop_requested = False
+        self.phase = Phase.IDLE
+        self._save_stats()
+        self.get_logger().info('=== EXERCISE STOPPED ===')
+
+    def _publish_stats(self):
+        msg = String()
+        msg.data = json.dumps({
+            'running': self.running,
+            'successful_picks': self.successful_picks,
+            'failed_picks': self.failed_picks,
+            'run_time_secs': round(self._active_run_secs(), 1),
+            'mean_pick_time_secs': round(self._mean_pick_time(), 1),
+            'phase': self.phase.name,
+        })
+        self.pub_stats.publish(msg)
+
+    def _publish_phase(self):
+        msg = String()
+        msg.data = f'exercise: {self.phase.name}'
+        self.pub_state.publish(msg)
+
+    # ---- ROS service call helpers (same pattern as line_item.py) ----
+    def _call_trigger(self, service_name, timeout_sec=2.0, move_timeout_sec=20.0):
+        name = f'ex_trig_{int(time.time())}'
+        try:
+            n = Node(name)
+            c = n.create_client(Trigger, service_name)
+            if not c.wait_for_service(timeout_sec):
+                raise RuntimeError(f'{service_name} not available')
+            fut = c.call_async(Trigger.Request())
+            t = 0
+            while not fut.done() and t < move_timeout_sec / 0.1:
+                rclpy.spin_once(n, timeout_sec=0.1); t += 1
+            if not fut.done():
+                raise TimeoutError(f'{service_name} timed out')
+            n.destroy_node()
+            return True
+        except Exception as e:
+            self.get_logger().error(f'{service_name}: {e}')
+            try: n.destroy_node()
+            except: pass
+            return False
+
+    def _call_move(self, service_name, pose, timeout_sec=2.0, move_timeout_sec=20.0):
+        name = f'ex_move_{int(time.time())}'
+        try:
+            n = Node(name)
+            c = n.create_client(MoveRobot, service_name)
+            if not c.wait_for_service(timeout_sec):
+                raise RuntimeError(f'{service_name} not available')
+            req = MoveRobot.Request(); req.target_pose = pose
+            fut = c.call_async(req)
+            t = 0
+            while not fut.done() and t < move_timeout_sec / 0.1:
+                rclpy.spin_once(n, timeout_sec=0.1); t += 1
+            if not fut.done():
+                raise TimeoutError(f'{service_name} timed out')
+            n.destroy_node()
+            return True
+        except Exception as e:
+            self.get_logger().error(f'{service_name}: {e}')
+            try: n.destroy_node()
+            except: pass
+            return False
+
+    def _call_best_pick(self, timeout_sec=5.0):
+        name = f'ex_bp_{int(time.time())}'
+        try:
+            n = Node(name)
+            c = n.create_client(BestPick, '/get_best_pick')
+            if not c.wait_for_service(timeout_sec):
+                self.get_logger().error('best_pick not available')
+                n.destroy_node(); return None
+            req = BestPick.Request()
+            req.expected_width = 0.0
+            req.expected_length = 0.0
+            req.tolerance_pct = 0.0
+            req.units = ''
+            fut = c.call_async(req)
+            t = 0
+            while not fut.done() and t < 100:
+                rclpy.spin_once(n, timeout_sec=0.1); t += 1
+            if not fut.done():
+                n.destroy_node(); return None
+            result = fut.result()
+            n.destroy_node()
+            if not result.success or not result.detection:
+                return None
+            best = result.detection
+            pose = PoseStamped()
+            pose.header.frame_id = 'base'
+            pose.pose.position.x = float(best.base_x)
+            pose.pose.position.y = float(best.base_y)
+            pose.pose.position.z = float(best.base_z)
+            pose.pose.orientation.w = 1.0
+            return pose
+        except Exception as e:
+            self.get_logger().error(f'best_pick: {e}')
+            try: n.destroy_node()
+            except: pass
+            return None
+
+    # ---- state machine ----
+    def _tick(self):
+        now = time.monotonic()
+
+        # always publish stats
+        self._publish_stats()
+
+        # robot offline check
+        if not self._robot_online(now):
+            if self.phase != Phase.OFFLINE:
+                self.phase = Phase.OFFLINE
+                self._publish_phase()
+            return
+
+        # came online
+        if self.phase == Phase.OFFLINE:
+            self.phase = Phase.WAIT_BIN if self.running else Phase.IDLE
+            self._publish_phase()
+
+        # not running
+        if not self.running:
+            self.phase = Phase.IDLE
+            self._publish_phase()
+            return
+
+        # ----- WAIT_BIN -----
+        if self.phase == Phase.WAIT_BIN:
+            if self.stop_requested:
+                self._finish_stop()
+            elif self._bin_ok(now):
+                self.pick_cycle_start = time.monotonic()
+                if self.pick_origin == 'home':
+                    self._begin_detection('home')
+                else:
+                    self._begin_detection('drop')
+
+        # ----- DETECTING -----
+        elif self.phase == Phase.DETECTING:
+            self.target_pose = self._call_best_pick()
+            if self.target_pose is not None:
+                self.get_logger().info(
+                    f'  pick target: ({self.target_pose.pose.position.x:.3f}, '
+                    f'{self.target_pose.pose.position.y:.3f}, '
+                    f'{self.target_pose.pose.position.z:.3f})')
+                self.phase = Phase.WAIT_ROBOT_IDLE
+            else:
+                self.get_logger().warn('  no pick found, retrying...')
+                if self.pick_origin != 'home':
+                    self._call_trigger('/robot_arm_move_from_tote_to_home_position')
+                    self._begin_motion_wait(Motion.MOVE_HOME_RETRY)
+                else:
+                    # wait a beat then retry
+                    self.phase = Phase.WAIT_BIN
+
+        # ----- WAIT_ROBOT_IDLE -----
+        elif self.phase == Phase.WAIT_ROBOT_IDLE:
+            if self._robot_stopped(now):
+                self.get_logger().info('  robot idle, sending pick command')
+                if self.pick_origin == 'home':
+                    ok = self._call_move('/robot_arm_move_from_home_to_bin_pick',
+                                         self.target_pose)
+                    if ok:
+                        self._begin_motion_wait(Motion.PICK_FROM_HOME)
+                    else:
+                        self._begin_detection('home')
+                else:
+                    ok = self._call_move('/robot_arm_move_from_tote_thru_home_to_pick_from_bin',
+                                         self.target_pose)
+                    if ok:
+                        self._begin_motion_wait(Motion.PICK_FROM_DROP)
+                    else:
+                        self._call_trigger('/robot_arm_move_from_tote_to_home_position')
+                        self._begin_motion_wait(Motion.MOVE_HOME_RETRY)
+
+        # ----- WAIT_MOTION_START -----
+        elif self.phase == Phase.WAIT_MOTION_START:
+            if self._robot_started(now):
+                self.get_logger().info('  robot moving...')
+                self.phase = Phase.WAIT_MOTION_STOP
+
+        # ----- WAIT_MOTION_STOP -----
+        elif self.phase == Phase.WAIT_MOTION_STOP:
+            if self._robot_stopped(now):
+                if self.pending_motion in (Motion.PICK_FROM_HOME, Motion.PICK_FROM_DROP):
+                    self.get_logger().info('  pick complete, checking grip')
+                    self.delay_start = time.monotonic()
+                    self.phase = Phase.WAIT_GRIP
+
+                elif self.pending_motion == Motion.MOVE_TO_DROP:
+                    self.get_logger().info('  at drop point, checking grip')
+                    if self._grip_ok():
+                        self.get_logger().info('  grip OK, dropping')
+                        self._call_trigger('/robot_arm_drop_item')
+                        self.delay_start = time.monotonic()
+                        self.pending_vacuum = VacuumResult.SUCCESS
+                        self.phase = Phase.WAIT_VACUUM_OFF
+                    else:
+                        self.get_logger().warn('  lost grip at drop, retrying')
+                        self._call_trigger('/robot_arm_drop_item')
+                        self.pending_vacuum = VacuumResult.FAILED_DELIVERY
+                        self.phase = Phase.WAIT_VACUUM_OFF
+
+                elif self.pending_motion == Motion.MOVE_HOME_RETRY:
+                    self.get_logger().info('  back home after retry')
+                    self.pending_motion = None
+                    self.pick_origin = 'home'
+                    self.phase = Phase.WAIT_BIN
+
+                elif self.pending_motion == Motion.MOVE_HOME_STOP:
+                    self.get_logger().info('  home after stop')
+                    self._finish_stop()
+
+        # ----- WAIT_GRIP -----
+        elif self.phase == Phase.WAIT_GRIP:
+            if (time.monotonic() - self.delay_start) > self.GRIP_DELAY:
+                if self._grip_ok():
+                    self.get_logger().info('  grip confirmed, moving to drop')
+                    ok = self._call_move('/robot_arm_move_from_bin_thru_home_to_tote',
+                                         self.target_pose)
+                    if ok:
+                        self._begin_motion_wait(Motion.MOVE_TO_DROP)
+                    else:
+                        self.get_logger().warn('  move to drop failed, recovering')
+                        self._call_trigger('/robot_arm_drop_item')
+                        self._call_trigger('/robot_arm_move_from_bin_to_home_position')
+                        self._begin_motion_wait(Motion.MOVE_HOME_RETRY)
+                else:
+                    self.get_logger().warn('  grip failed, retrying')
+                    self.failed_picks += 1
+                    self._call_trigger('/robot_arm_drop_item')
+                    self.pending_vacuum = VacuumResult.FAILED_PICK
+                    self.phase = Phase.WAIT_VACUUM_OFF
+
+        # ----- WAIT_VACUUM_OFF -----
+        elif self.phase == Phase.WAIT_VACUUM_OFF:
+            if self.pending_vacuum == VacuumResult.FAILED_PICK and not self.vacuum_on:
+                self.get_logger().info('  vacuum off after failed pick, recovering home')
+                self._call_trigger('/robot_arm_move_from_bin_to_home_position')
+                self._begin_motion_wait(Motion.MOVE_HOME_RETRY)
+
+            elif self.pending_vacuum == VacuumResult.FAILED_DELIVERY and not self.vacuum_on:
+                self.get_logger().info('  vacuum off after failed delivery, recovering home')
+                self.failed_picks += 1
+                self._call_trigger('/robot_arm_move_from_tote_to_home_position')
+                self._begin_motion_wait(Motion.MOVE_HOME_RETRY)
+
+            elif self.pending_vacuum == VacuumResult.SUCCESS:
+                drop_delay = 1.0 if not self.SUCTION_ENABLED else self.DROP_DELAY
+                if (time.monotonic() - self.delay_start) > drop_delay:
+                    self.successful_picks += 1
+                    cycle_time = time.monotonic() - self.pick_cycle_start
+                    self.pick_times.append(cycle_time)
+                    self.get_logger().info(
+                        f'  === PICK #{self.successful_picks} OK === '
+                        f'cycle: {cycle_time:.1f}s  mean: {self._mean_pick_time():.1f}s')
+                    self.pending_vacuum = None
+                    self._save_stats()
+
+                    # check stop or continue
+                    if self.stop_requested:
+                        self.get_logger().info('  stop requested, homing')
+                        self._call_trigger('/robot_arm_move_from_tote_to_home_position')
+                        self._begin_motion_wait(Motion.MOVE_HOME_STOP)
+                    elif self._bin_ok(now):
+                        # continue from drop point
+                        self.pick_origin = 'drop'
+                        self.pick_cycle_start = time.monotonic()
+                        self._begin_detection('drop')
+                    else:
+                        # bin gone, go home and wait
+                        self.get_logger().info('  bin gone, homing')
+                        self._call_trigger('/robot_arm_move_from_tote_to_home_position')
+                        self._begin_motion_wait(Motion.MOVE_HOME_RETRY)
+
+        self._publish_phase()
+
+    # ---- helpers ----
+    def _begin_detection(self, origin):
+        self.pick_origin = origin
+        self.phase = Phase.DETECTING
+
+    def _begin_motion_wait(self, motion):
+        self.pending_motion = motion
+        self.phase = Phase.WAIT_MOTION_START
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ExerciseNode()
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,31 @@
+net::ERR_CONNECTION_REFUSED
+pollRosState @ (index):1016Understand this errorAI
+(index):1016 
+            
+            
+           GET http://10.64.7.39:8080/api/ros/state net::ERR_CONNECTION_REFUSED
+pollRosState @ (index):1016Understand this errorAI
+(index):1016 
+            
+            
+           GET http://10.64.7.39:8080/api/ros/state net::ERR_CONNECTION_REFUSED
+pollRosState @ (index):1016Understand this errorAI
+(index):2046 
+            
+            
+           GET http://10.64.7.39:8080/api/ros/camera_image net::ERR_CONNECTION_REFUSED
+pollCamImage @ (index):2046Understand this errorAI
+(index):2039 
+            
+            
+           GET http://10.64.7.39:8080/api/ros/aruco_marker net::ERR_CONNECTION_REFUSED
+pollAruco @ (index):2039Understand this errorAI
+(index):2617 
+            
+            
+           GET http://10.64.7.39:8080/api/exercise/stats net::ERR_CONNECTION_REFUSED
+pollExercise @ (index):2617Understand this errorAI
+(index):1016 
+            
+            
+           GET http://10.64.7.39:8080/api/ros/state net::ERR_CONNEC

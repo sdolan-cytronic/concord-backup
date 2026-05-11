@@ -1,0 +1,20 @@
+---
+name: cypick_robot_server motion services block until motion complete
+description: As of 2026-04-20, every motion service in cypick_robot_server waits for /robot_moving to drop to false before returning success — no more compensating wait loops in callers
+type: project
+originSessionId: 4877dfec-5adb-4dea-bbaf-41f5a2864d89
+---
+Every motion-issuing service in `cypick_robot_server` (the C++ live robot_server_node) now blocks inside the callback until `/robot_moving` transitions True→False. The service response signals real motion completion, not TCP dispatch. This affects:
+
+`/move_robot`, `/robot_arm_move_from_home_to_bin_pick`, `/robot_arm_move_from_bin_thru_home_to_tote`, `/robot_arm_move_from_tote_thru_home_to_pick_from_bin`, `/robot_arm_move_from_home_to_tote`, `/robot_arm_drop_item`, `/robot_arm_drop_item_into_autobagger`, `/robot_arm_move_from_tote_to_home_position`, `/robot_arm_move_from_bin_to_home_position`, `/robot_arm_cycle_autobagger`, `/robot_jog_relative`, `/robot_move_pose_absolute`.
+
+`/suction_on` and `/suction_off` are exempt — they issue no motion and must remain fast.
+
+**Why:** Before 2026-04-20 the C++ motion services were fire-and-forget — `res->success = ok` where `ok` meant `send_script()` TCP write succeeded. Callers that trusted the response (`picker_node`'s `_call_move`) grip-checked before the arm had arrived and DROP'd. `robocanvas/server.py`'s `/api/ros/service/move_robot` papered over it with a `wait:True` loop watching `/robot_moving`, which is why `auto_pick.py` worked while `/pick` did not. The fix moved the wait inside the service.
+
+**How to apply:**
+- Any new motion-issuing service in `cypick_robot_server` must call `send_motion_script` (not `send_script`). `send_script` is now reserved for pure-I/O calls like suction.
+- The executor is `MultiThreadedExecutor(2)`; the `/robot_moving` and `/robot_ready` subscriptions live in `state_cb_group_`, a separate MutuallyExclusive group from the default. Don't put services into `state_cb_group_` or you'll re-introduce the deadlock that made the subscription starve during a blocking callback.
+- Tunables in `system_config.yaml` under `robot_motion`: `motion_wait_timeout_sec` (60s hard cap), `motion_wait_start_timeout_sec` (2s grace for observing the moving=true edge; sub-2s moves fall through as success), `motion_wait_poll_sec` (0.05s).
+- `robocanvas/server.py`'s `/api/ros/service/move_robot` no longer needs a wait loop; don't re-add one. `wait`/`timeout` JSON fields are accepted for backwards compatibility and ignored.
+- If a future caller wants a true fire-and-forget motion (e.g. for streaming jogs), add a separate service rather than reverting the existing contract.

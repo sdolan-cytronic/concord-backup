@@ -1,0 +1,2 @@
+- [Transform calibration ignores rotation](feedback_transform_rotation.md) — autobag ArUco/camera transform: only X/Y/Z matter, never validate rotation
+- [Autobag project ROS2 setup](project_autobag.md) — domain id 1, no UR driver, marker is 33.5mm, see SESSION_NOTES_2026-04-07.md

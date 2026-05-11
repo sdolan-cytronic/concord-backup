@@ -1,0 +1,15 @@
+2026/04/28-13:44:35.891 53447 Reusing MANIFEST /home/ros2/.config/google-chrome/Default/WebStorage/15/IndexedDB/indexeddb.leveldb/MANIFEST-000001
+2026/04/28-13:44:35.891 53447 Recovering log #4
+2026/04/28-13:44:35.891 53447 Reusing old log /home/ros2/.config/google-chrome/Default/WebStorage/15/IndexedDB/indexeddb.leveldb/000004.log 
+2026/04/28-13:46:20.267 53447 Level-0 table #8: started
+2026/04/28-13:46:20.270 53447 Level-0 table #8: 41166 bytes OK
+2026/04/28-13:46:20.273 53447 Delete type=0 #4
+2026/04/28-13:46:20.274 53447 Manual compaction at level-0 from (begin) .. (end); will stop at (end)
+2026/04/28-13:46:20.274 53447 Manual compaction at level-1 from (begin) .. (end); will stop at '\x00\x02\x01\x1f\x04\x03\x01\x06\x00Q\x00U\x00E\x00U\x00E\x00D\x03\x00\x00\x00\x00\x00\x00L@\x03\x000Ld]\xddyB\x00\x03\x00\x00\x00\x00\x00\x00;@' @ 1058 : 1
+2026/04/28-13:46:20.274 53447 Compacting 1@1 + 1@2 files
+2026/04/28-13:46:20.277 53447 Generated table #9@1: 52 keys, 6870 bytes
+2026/04/28-13:46:20.277 53447 Compacted 1@1 + 1@2 files => 6870 bytes
+2026/04/28-13:46:20.280 53447 compacted to: files[ 0 0 1 0 0 0 0 ]
+2026/04/28-13:46:20.281 53447 Delete type=2 #8
+2026/04/28-13:46:20.281 53447 Delete type=2 #5
+2026/04/28-13:46:20.281 53447 Manual compaction at level-1 from '\x00\x02\x01\x1f\x04\x03\x01\x06\x00Q\x00U\x00E\x00U\x00E\x00D\x03\x00\x00\x00\x00\x00\x00L@\x03\x000Ld]\xddyB\x00\x03\x00\x00\x00\x00\x00\x00;@' @ 1058 : 1 .. (end); will stop at (end)

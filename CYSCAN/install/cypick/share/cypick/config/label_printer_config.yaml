@@ -1,0 +1,3 @@
+label_printer:
+  printer_ip: "10.64.19.124"
+  printer_port: 9100

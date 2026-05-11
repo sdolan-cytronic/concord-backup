@@ -1,0 +1,178 @@
+# Line Item v3 — Picker Node
+
+## What Changed
+
+v3 replaces both `auto_pick.py` (command line script) and `line_item` v1/v2 (ROS state machines) with a single ROS2 node.
+
+| | v1 | v2 | v3 (picker) |
+|--|----|----|-------------|
+| States | 31 | 12 | 7 |
+| Error handling | Silent retry | Silent retry | Pause, alert operator, wait for Fixed/Abort |
+| Recovery | Restart the node | Restart the node | `/picker/reset` — safe home from any position |
+| WMS required | Yes | Yes | No — optional |
+| Bin sensor required | Yes | Yes | No — configurable |
+| Command line use | No | No | Yes — `ros2 service call /pick` |
+| Temp node leaks | Yes | Yes | No — persistent clients |
+| Operator feedback | Lights only | Lights only | Andon + operator page with buttons |
+| Dashboard compat | Native | Native | Publishes on legacy topics |
+
+## How to Use
+
+### Start the node
+
+```bash
+ros2 run cypick picker --ros-args --params-file ~/autobag/src/cypick/config/system_config.yaml
+```
+
+The node starts in IDLE and waits for a `/pick` service call.
+
+### Pick from command line (no WMS)
+
+```bash
+# Pick 5 items
+ros2 service call /pick cypick_msgs/srv/LineItem "{quantity: 5}"
+
+# Pick 1 item with size gate
+ros2 service call /pick cypick_msgs/srv/LineItem \
+  "{quantity: 1, expected_width: 100, expected_length: 80, units: 'mm', tolerance_pct: 10}"
+
+# Pick with autobagger on last item
+ros2 service call /pick cypick_msgs/srv/LineItem \
+  "{sku: 'ABC123', quantity: 3, autobagger_mode: true}"
+```
+
+The service call blocks until all picks are done (or aborted), then returns success/fail.
+
+### Pick via WMS (through api_node)
+
+Same as before — WMS sends `POST /api/line_item` to api_node, api_node calls the `/pick` service. The only change is api_node calls `/pick` instead of `/line_item`.
+
+### Emergency reset
+
+From command line:
+```bash
+ros2 service call /picker/reset std_srvs/srv/Trigger
+```
+
+From operator page: press the **Reset Robot to Home** button.
+
+What it does:
+1. Cancels any active pick
+2. Turns off suction
+3. Moves through safe_high_bin_center (avoids hitting bin walls)
+4. Moves to home position
+5. Clears RTDE registers (robot_moving=0, in_bin=0)
+6. Sets andon to green
+7. Returns to IDLE
+
+### Check status
+
+```bash
+ros2 service call /picker/status std_srvs/srv/Trigger
+```
+
+Returns JSON with state, pick counts, sensor readings.
+
+## States
+
+| State | Num | What's happening |
+|-------|-----|-----------------|
+| IDLE | 0 | Waiting for /pick call |
+| WAITING_BIN | 1 | Waiting for bin sensor (if require_bin_present=true) |
+| DETECTING | 5 | Running vision detection |
+| PICKING | 6 | Robot moving to bin to pick item |
+| TRANSPORTING | 10 | Robot moving picked item to tote |
+| DROPPING | 18 | Releasing item at tote |
+| DROP_SUCCESS | 20 | Item released successfully |
+| BAGGING | 22 | Cycling autobagger |
+| ERROR | 30 | Waiting for operator (Fixed/Abort) |
+| RESETTING | 31 | Emergency reset in progress |
+
+Published on `/picker/state` (String) and `/picker/state_num` (Int32).
+Also published on `/line_item_state_machine_state` and `/line_item_state_machine_num` for dashboard compatibility.
+
+## Error Flow
+
+When an error occurs (dropped item, empty bin, bagger jam):
+
+1. Robot moves to safe position
+2. Andon light goes red, buzzer pulses 3 times
+3. Operator page shows red banner with error details
+4. Node blocks, waiting for operator decision
+5. **Fixed** — operator resolved the issue, picker retries the pick
+6. **Abort** — order cannot continue, WMS gets close_bin call, picker stops
+
+See `docs/error-handling-design.md` for full details.
+
+## Pick Cycle Detail
+
+```
+receive /pick {quantity: N}
+│
+├── for each item 1..N:
+│   │
+│   ├── detect (call /get_best_pick with size gate if provided)
+│   │     fail → report BIN_EMPTY error → fixed: retry / abort: stop
+│   │
+│   ├── apply pick offset, check workspace bounds
+│   │
+│   ├── pick from bin
+│   │   ├── 1st pick: /robot_arm_move_from_home_to_bin_pick
+│   │   └── 2nd+:    /robot_arm_move_from_tote_thru_home_to_pick_from_bin
+│   │
+│   ├── check grip (0.3s delay)
+│   │     fail → retract to home → report DROP error → fixed: retry / abort: stop
+│   │
+│   ├── transport: /robot_arm_move_from_bin_thru_home_to_tote
+│   │
+│   ├── check grip after transit
+│   │     fail → report DROP error → fixed: retry / abort: stop
+│   │
+│   ├── drop: /robot_arm_drop_item
+│   │
+│   └── if last item + autobagger_mode:
+│         /robot_arm_cycle_autobagger
+│         fail → report AUTOBAGGER error → fixed: retry / abort: stop
+│
+├── move to home
+├── if WMS: call close_bin
+└── return {success: true, message: "Completed N/N picks"}
+```
+
+## Configuration
+
+In `system_config.yaml`:
+
+```yaml
+picker:
+  require_bin_present: false     # true = wait for bin sensor
+  pick_offset_x: -0.025         # suction cup offset compensation (meters)
+  pick_offset_y: -0.005
+  pick_offset_z: 0.0
+  events_url: http://localhost:9091   # upload server for error reporting
+
+andon:
+  green_output: 5                # PLC digital output pins
+  amber_output: 6
+  red_output: 7
+  buzzer_output: 8
+```
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `src/cypick/cypick/picker.py` | The node — 350 lines |
+| `src/cypick/config/system_config.yaml` | picker + andon config sections |
+| `training-upload-server/server.py` | Events API + operator page with reset button |
+| `docs/error-handling-design.md` | Error flow design |
+| `docs/picker-node-design.md` | Original design doc |
+| `docs/line-item-v3.md` | This file |
+
+## Migration from v1/v2
+
+1. Stop old line_item node
+2. Start picker node
+3. Change api_node to call `/pick` instead of `/line_item` (same service type: `LineItem`)
+4. Dashboard works automatically (picker publishes on legacy topics)
+5. `auto_pick.py` is no longer needed

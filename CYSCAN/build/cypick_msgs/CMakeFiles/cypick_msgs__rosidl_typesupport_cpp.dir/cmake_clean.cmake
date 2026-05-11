@@ -1,0 +1,42 @@
+file(REMOVE_RECURSE
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/best_pick_observation__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/best_pick_observation__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/detection__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/detection__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/detection_observation__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/detection_observation__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/grip_quality__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/grip_quality__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/robot_server_observation__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/msg/robot_server_observation__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/best_pick__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/best_pick__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/detected_objects__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/detected_objects__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/line_item__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/line_item__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/move_robot__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/move_robot__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/print_and_pick__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/print_and_pick__type_support.cpp.o.d"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/set_zpl_data__type_support.cpp.o"
+  "CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/rosidl_typesupport_cpp/cypick_msgs/srv/set_zpl_data__type_support.cpp.o.d"
+  "libcypick_msgs__rosidl_typesupport_cpp.pdb"
+  "libcypick_msgs__rosidl_typesupport_cpp.so"
+  "rosidl_typesupport_cpp/cypick_msgs/msg/best_pick_observation__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/msg/detection__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/msg/detection_observation__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/msg/grip_quality__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/msg/robot_server_observation__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/srv/best_pick__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/srv/detected_objects__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/srv/line_item__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/srv/move_robot__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/srv/print_and_pick__type_support.cpp"
+  "rosidl_typesupport_cpp/cypick_msgs/srv/set_zpl_data__type_support.cpp"
+)
+
+# Per-language clean rules from dependency scanning.
+foreach(lang CXX)
+  include(CMakeFiles/cypick_msgs__rosidl_typesupport_cpp.dir/cmake_clean_${lang}.cmake OPTIONAL)
+endforeach()

@@ -1,0 +1,7 @@
+2026/04/20-11:44:14.647 53445 Reusing MANIFEST /home/ros2/.config/google-chrome/Default/WebStorage/15/IndexedDB/indexeddb.leveldb/MANIFEST-000001
+2026/04/20-11:44:14.648 53445 Recovering log #3
+2026/04/20-11:44:14.649 53445 Reusing old log /home/ros2/.config/google-chrome/Default/WebStorage/15/IndexedDB/indexeddb.leveldb/000003.log 
+2026/04/20-11:46:26.708 53447 Level-0 table #5: started
+2026/04/20-11:46:26.711 53447 Level-0 table #5: 123961 bytes OK
+2026/04/20-11:46:26.714 53447 Delete type=0 #3
+2026/04/20-11:46:26.714 53447 Manual compaction at level-0 from (begin) .. (end); will stop at (end)

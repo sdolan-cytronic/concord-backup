@@ -1,0 +1,53 @@
+flowchart LR
+  SM[system_monitor]
+  RS[robot_server]
+  PICK[picker]
+  DET[detection_server]
+  BPS[best_pick_server]
+  BIN[bin_present_node]
+  REC[pick_recorder]
+  API[api_node]
+  CAL[camera_extrinsics_calibrator]
+  RMC[resource_monitor C++]
+  RSCAM[realsense2_camera]
+  TF[static_transform_publisher]
+  DASH[web/server.py dashboard]
+
+  SM -- /robot_ready --> API
+  SM -- /robot_ready --> PICK
+  SM -- /robot_ready --> RS
+  SM -- /robot_moving --> RS
+  SM -- /robot_moving --> REC
+  SM -- /vacuum_on --> REC
+  SM -- /tote_present --> REC
+  SM -- /autobagger_connected --> API
+  SM -- /suction_grasp_quality --> PICK
+  SM -- /suction_grasp_quality --> REC
+  SM -- /robot_in_or_over_bin --> REC
+  SM -- /system_monitor_connected --> REC
+  SM -- /robot_tcp_pose --> REC
+  SM -- /joint_states --> CAL
+  SM -- "TF base_link->tool0" --> CAL
+
+  RS -- /robot_ok_for_command --> PICK
+
+  PICK -- "/picker/state + /picker/state_num + legacy topics" --> DASH
+
+  DET -- ~/observation --> REC
+  DET -- ~/observation --> DASH
+  BPS -- ~/observation --> REC
+  BPS -- ~/observation --> DASH
+
+  BIN -- /bin_present --> PICK
+  BIN -- /bin_present --> REC
+
+  RSCAM -- "color/depth/info" --> DET
+  RSCAM -- "color/depth/info" --> CAL
+
+  TF -- "static TF base_link->camera_link" --> DET
+  TF -- "static TF base_link->camera_link" --> CAL
+
+  RMC -- /diagnostics --> DASH
+  RMC -- ~/snapshot --> DASH
+
+  REC -- ~/status --> DASH

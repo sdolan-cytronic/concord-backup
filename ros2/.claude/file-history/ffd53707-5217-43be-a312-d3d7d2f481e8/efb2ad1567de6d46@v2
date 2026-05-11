@@ -1,0 +1,1615 @@
+#!/usr/bin/env python3
+"""CyPick Dashboard Server - serves web dashboard and REST APIs for config/node/log management.
+
+Includes a ROS2 bridge node that subscribes to topics and proxies service calls,
+eliminating the need for rosbridge_server.
+"""
+
+import os
+# Set ROS environment BEFORE importing rclpy
+os.environ['ROS_DOMAIN_ID'] = '1'
+os.environ['ROS_LOCALHOST_ONLY'] = '1'
+
+try:
+    from flask import Flask, request, jsonify, send_file, Response
+except ImportError:
+    print("Flask required. Install with: pip3 install flask")
+    exit(1)
+
+import yaml
+import subprocess
+import signal
+import threading
+import time
+import json
+import base64
+import math
+from collections import deque
+from pathlib import Path
+from datetime import datetime
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+from rclpy.executors import SingleThreadedExecutor
+
+from std_msgs.msg import Bool, String, Int32
+from geometry_msgs.msg import PoseStamped
+from sensor_msgs.msg import JointState, Image, CameraInfo
+from tf2_msgs.msg import TFMessage
+from diagnostic_msgs.msg import DiagnosticArray
+from std_srvs.srv import SetBool, Trigger
+from rcl_interfaces.srv import GetParameters, SetParameters, ListParameters
+from rcl_interfaces.msg import Parameter, ParameterValue, ParameterType
+
+try:
+    from cypick_msgs.msg import GripQuality, DetectionObservation
+    from cypick_msgs.srv import MoveRobot, BestPick
+    _HAS_CYPICK_MSGS = True
+except ImportError:
+    _HAS_CYPICK_MSGS = False
+    print("[WARN] cypick_msgs not found - custom message subscriptions disabled")
+
+app = Flask(__name__)
+
+CONFIG_DIR = Path('/home/ros2/autobag/src/cypick/config')
+SYSTEM_CONFIG_FILE = CONFIG_DIR / 'system_config.yaml'
+_SCRIPT_DIR = Path(__file__).resolve().parent
+DASHBOARD_HTML = _SCRIPT_DIR / 'dashboard.html'
+PICKS_HTML_FILE = _SCRIPT_DIR / 'picks.html'
+STATS_HTML_FILE = _SCRIPT_DIR / 'stats.html'
+UPLOAD_SERVER_URL = os.environ.get('UPLOAD_SERVER_URL', 'http://localhost:9091')
+ROS_LOG_DIR = Path(os.path.expanduser('~/.ros/log'))
+ROS_SETUP = 'source /opt/ros/humble/setup.bash && source /home/ros2/autobag/install/setup.bash && export ROS_LOCALHOST_ONLY=1 && export ROS_DOMAIN_ID=1'
+KNOWN_NODES = [
+    'detection_server', 'api_node', 'robot_server', 'system_monitor',
+    'line_item', 'best_pick_server', 'resource_monitor', 'bin_present_node',
+    'realsense_camera', 'rosbridge', 'static_tf', 'image_capture_node',
+    'line_item_exercise',
+]
+
+# Map node name to its ROS package (defaults to 'cypick' if not listed)
+NODE_PACKAGES = {
+    'bin_present_node': 'opta_bridge',
+}
+
+# Custom launch commands for nodes that aren't simple 'ros2 run cypick <name>'
+NODE_CUSTOM_COMMANDS = {
+    'realsense_camera': 'ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true',
+    'rosbridge': 'ros2 launch rosbridge_server rosbridge_websocket_launch.xml',
+    'static_tf': 'ros2 run tf2_ros static_transform_publisher --x -0.032 --y -0.5451 --z 1.0021 --yaw -1.57259 --pitch 1.56941 --roll 3.14041 --frame-id base_link --child-frame-id camera_link',
+}
+
+# Map package entry-point name to actual ROS node name (when they differ)
+NODE_ROS_NAMES = {
+    'api_node': 'api_state_listener',
+    'robot_server': 'robot_server_node',
+    'line_item': 'line_item_server',
+    'line_item_exercise': 'exercise_node',
+    'realsense_camera': 'camera',
+    'rosbridge': 'rosbridge_websocket',
+    'static_tf': 'static_transform_publisher',
+}
+
+def _node_run_cmd(name):
+    """Return the shell command to launch a node."""
+    # Build static_tf command from config so it stays in sync
+    if name == 'static_tf':
+        try:
+            full = yaml.safe_load(SYSTEM_CONFIG_FILE.read_text())
+            params = full.get('/**', {}).get('ros__parameters', full) if '/**' in full else full
+            ct = params.get('camera_transform', {})
+            cmd = (f'ros2 run tf2_ros static_transform_publisher'
+                   f' --x {ct["x"]} --y {ct["y"]} --z {ct["z"]}'
+                   f' --yaw {ct["yaw"]} --pitch {ct["pitch"]} --roll {ct["roll"]}'
+                   f' --frame-id {ct["frame_id"]} --child-frame-id {ct["child_frame_id"]}')
+            return f'{ROS_SETUP} && {cmd}'
+        except Exception:
+            pass  # Fall through to hardcoded command
+    if name in NODE_CUSTOM_COMMANDS:
+        return f'{ROS_SETUP} && {NODE_CUSTOM_COMMANDS[name]}'
+    pkg = NODE_PACKAGES.get(name, 'cypick')
+    params_file = str(SYSTEM_CONFIG_FILE)
+    return f'{ROS_SETUP} && ros2 run {pkg} {name} --ros-args --params-file {params_file}'
+
+
+def _node_kill_pattern(name):
+    """Return the pkill -f regex for a node.
+
+    `ros2 run <pkg> <name>` spawns a wrapper process whose argv contains
+    'ros2 run <pkg> <name>', and a child process whose argv is the actual
+    binary at `<install>/lib/<pkg>/<name>`. Killing only the wrapper leaves
+    the child orphaned. Match both forms so escalation sees the real state.
+    """
+    if name in NODE_CUSTOM_COMMANDS:
+        return NODE_CUSTOM_COMMANDS[name]
+    pkg = NODE_PACKAGES.get(name, 'cypick')
+    return f'(ros2 run {pkg} {name}|lib/{pkg}/{name})'
+
+
+# Managed subprocess tracking
+managed = {}  # {node_name: {"proc": Popen, "log": deque, "thread": Thread}}
+
+
+# ============================================================
+# ROS2 BRIDGE NODE
+# ============================================================
+class DashboardBridge(Node):
+    """ROS2 node that subscribes to topics and caches latest values for the REST API."""
+
+    def __init__(self):
+        super().__init__('dashboard_bridge')
+        self.get_logger().info('DashboardBridge starting...')
+
+        # Shared data cache - simple dict assignment is atomic under GIL
+        self._state = {
+            'robot_ready': None,
+            'robot_ok_for_command': None,
+            'robot_moving': None,
+            'vacuum_on': None,
+            'bin_present': None,
+            'tote_present': None,
+            'system_monitor_connected': None,
+            'autobagger_connected': None,
+            'tcp_pose': None,
+            'joint_states': None,
+            'state_machine_state': None,
+            'state_machine_num': None,
+            'grip_quality': None,
+            'observation': None,
+            'tf_data': {},
+            'camera_info': None,
+            'camera_image': None,
+            'depth_image': None,
+            'workspace_roi': None,
+        }
+        self._roi_computed = False
+        self._diagnostics = None
+        self._resource_snapshot = None
+        self._capture_status = None
+        self._last_update = 0
+
+        # Service calls use temporary nodes — no pre-created clients needed
+
+        # RELIABLE subscriptions — matches realsense2 / system_monitor publishers,
+        # which default to RELIABLE in current versions. Mismatched QoS is silent
+        # (no error, just no messages) so this is the most common cause of the
+        # bridge appearing dead even though everything is "running".
+        qos_best = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        # Transient local for latched topics like /tf_static
+        qos_static = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+
+        # Boolean topics
+        bool_topics = [
+            ('robot_ready', '/robot_ready'),
+            ('robot_ok_for_command', '/robot_ok_for_command'),
+            ('robot_moving', '/robot_moving'),
+            ('vacuum_on', '/vacuum_on'),
+            ('bin_present', '/bin_present'),
+            ('tote_present', '/tote_present'),
+            ('system_monitor_connected', '/system_monitor_connected'),
+            ('autobagger_connected', '/autobagger_connected'),
+        ]
+        for key, topic in bool_topics:
+            self.create_subscription(
+                Bool, topic,
+                lambda msg, k=key: self._on_bool(k, msg),
+                qos_best,
+            )
+
+        # TCP Pose
+        self.create_subscription(
+            PoseStamped, '/robot_tcp_pose',
+            self._on_pose, qos_best,
+        )
+
+        # Joint States
+        self.create_subscription(
+            JointState, '/joint_states',
+            self._on_joints, qos_best,
+        )
+
+        # State machine
+        self.create_subscription(
+            String, '/line_item_state_machine_state',
+            self._on_sm_state, qos_best,
+        )
+        self.create_subscription(
+            Int32, '/line_item_state_machine_num',
+            self._on_sm_num, qos_best,
+        )
+
+        # Grip quality (custom msg)
+        if _HAS_CYPICK_MSGS:
+            self.create_subscription(
+                GripQuality, '/suction_grasp_quality',
+                self._on_grip, qos_best,
+            )
+            # Detection observation (for camera tab)
+            # Use depth=10 so detection_callback publishes aren't dropped by
+            # the 2 Hz periodic publisher filling a depth=1 queue.
+            self.create_subscription(
+                DetectionObservation, '/detection_server/observation',
+                self._on_observation,
+                QoSProfile(depth=10,
+                           reliability=ReliabilityPolicy.RELIABLE,
+                           durability=DurabilityPolicy.VOLATILE),
+            )
+
+        # TF topics
+        self.create_subscription(TFMessage, '/tf', self._on_tf, qos_best)
+        self.create_subscription(TFMessage, '/tf_static', self._on_tf_static, qos_static)
+
+        # Camera info
+        self.create_subscription(
+            CameraInfo, '/camera/camera/color/camera_info',
+            self._on_camera_info, qos_best,
+        )
+
+        # Camera color image (throttled by only keeping latest)
+        self.create_subscription(
+            Image, '/camera/camera/color/image_raw',
+            self._on_camera_image, qos_best,
+        )
+
+        # Depth image
+        self.create_subscription(
+            Image, '/camera/camera/aligned_depth_to_color/image_raw',
+            self._on_depth_image, qos_best,
+        )
+
+        # Diagnostics
+        self.create_subscription(
+            DiagnosticArray, '/diagnostics',
+            self._on_diagnostics, qos_best,
+        )
+
+        # Resource monitor snapshot
+        self.create_subscription(
+            String, '/resource_monitor/snapshot',
+            self._on_resource_snapshot, qos_best,
+        )
+
+        # Image capture status
+        self.create_subscription(
+            String, '/image_capture_node/status',
+            self._on_capture_status, qos_best,
+        )
+
+        # Exercise mode stats
+        self._exercise_stats = None
+        self.create_subscription(
+            String, '/exercise/stats',
+            self._on_exercise_stats, qos_best,
+        )
+        self.create_subscription(
+            String, '/exercise/state',
+            self._on_exercise_state, qos_best,
+        )
+
+        self.get_logger().info('DashboardBridge subscriptions active')
+
+    # --- Callbacks ---
+    def _on_bool(self, key, msg):
+        self._state[key] = msg.data
+        self._last_update = time.time()
+
+    def _on_pose(self, msg):
+        p = msg.pose.position
+        q = msg.pose.orientation
+        self._state['tcp_pose'] = {
+            'position': {'x': p.x, 'y': p.y, 'z': p.z},
+            'orientation': {'x': q.x, 'y': q.y, 'z': q.z, 'w': q.w},
+        }
+        self._last_update = time.time()
+
+    def _on_joints(self, msg):
+        self._state['joint_states'] = {
+            'name': list(msg.name),
+            'position': list(msg.position),
+        }
+        self._last_update = time.time()
+
+    def _on_sm_state(self, msg):
+        self._state['state_machine_state'] = msg.data
+        self._last_update = time.time()
+
+    def _on_sm_num(self, msg):
+        self._state['state_machine_num'] = msg.data
+        self._last_update = time.time()
+
+    def _on_grip(self, msg):
+        self._state['grip_quality'] = msg.quality
+        self._last_update = time.time()
+
+    def _on_observation(self, msg):
+        """Cache detection observation - serialize image as base64 and detections as dicts."""
+        img = msg.color_image
+        obs = {
+            'color_image': {
+                'width': img.width,
+                'height': img.height,
+                'encoding': img.encoding,
+                'step': img.step,
+                'data': base64.b64encode(bytes(img.data)).decode('ascii') if img.width > 0 else '',
+            },
+            'detections': [],
+        }
+        for d in msg.detections:
+            det = {
+                'class_id': d.class_id,
+                'confidence': d.confidence,
+                'rect_x': d.rect_x,
+                'rect_y': d.rect_y,
+                'rect_width': d.rect_width,
+                'rect_height': d.rect_height,
+                'center_x': d.center_x,
+                'center_y': d.center_y,
+                'depth': d.depth,
+                'flatness_score': d.flatness_score,
+                'normal_score': d.normal_score,
+                'base_x': d.base_x,
+                'base_y': d.base_y,
+                'base_z': d.base_z,
+                'physical_width': d.physical_width,
+                'physical_height': d.physical_height,
+            }
+            obs['detections'].append(det)
+        # Preserve last non-empty detections so the 2 Hz live feed (which publishes
+        # empty detections) doesn't clobber the ones from a detection_callback run.
+        # Cleared explicitly when a new best_pick request starts (see /api/ros/service/best_pick).
+        if not obs['detections']:
+            prev = self._state.get('observation') or {}
+            prev_dets = prev.get('detections') or []
+            if prev_dets:
+                obs['detections'] = prev_dets
+        self._state['observation'] = obs
+        self._last_update = time.time()
+
+    def _on_tf(self, msg):
+        saw_camera = False
+        for t in msg.transforms:
+            cid = t.child_frame_id
+            tr = t.transform.translation
+            ro = t.transform.rotation
+            self._state['tf_data'][cid] = {
+                'parent': t.header.frame_id,
+                'translation': {'x': tr.x, 'y': tr.y, 'z': tr.z},
+                'rotation': {'x': ro.x, 'y': ro.y, 'z': ro.z, 'w': ro.w},
+            }
+            if cid == 'camera_link':
+                saw_camera = True
+        self._last_update = time.time()
+        # Some setups publish camera_link on /tf rather than /tf_static. Trigger
+        # the ROI compute from here too so it doesn't depend on which topic.
+        if saw_camera:
+            self._compute_workspace_roi()
+
+    def _on_tf_static(self, msg):
+        self._on_tf(msg)
+        # Recompute ROI on every static-tf update. Cheap, and ensures the ROI
+        # tracks live changes to the camera transform without a server bounce.
+        self._compute_workspace_roi()
+
+    def _compute_workspace_roi(self):
+        """Project workspace limits to pixel ROI using TF and camera intrinsics."""
+        ci = self._state.get('camera_info')
+        tf_data = self._state.get('tf_data', {})
+        if not ci or 'camera_link' not in tf_data or 'camera_color_optical_frame' not in tf_data:
+            return
+        try:
+            import numpy as np
+            from scipy.spatial.transform import Rotation
+
+            k = ci['k']
+            fx, fy, cx, cy = k[0], k[4], k[2], k[5]
+
+            def tf_to_matrix(entry):
+                t = entry['translation']
+                r = entry['rotation']
+                R = Rotation.from_quat([r['x'], r['y'], r['z'], r['w']]).as_matrix()
+                T = np.eye(4)
+                T[:3, :3] = R
+                T[:3, 3] = [t['x'], t['y'], t['z']]
+                return T
+
+            # Build chain: base_link -> camera_link -> camera_color_frame -> camera_color_optical_frame
+            T = tf_to_matrix(tf_data['camera_link'])
+            if 'camera_color_frame' in tf_data:
+                T = T @ tf_to_matrix(tf_data['camera_color_frame'])
+            T = T @ tf_to_matrix(tf_data['camera_color_optical_frame'])
+            T_inv = np.linalg.inv(T)
+
+            # Read workspace limits from config
+            full = yaml.safe_load(SYSTEM_CONFIG_FILE.read_text())
+            params = full.get('/**', {}).get('ros__parameters', full) if '/**' in full else full
+            ws = params.get('workspace', {})
+            z = ws.get('floor', -0.02)
+            corners = [
+                [ws['x_min_limit'], ws['y_min_limit'], z],
+                [ws['x_max_limit'], ws['y_min_limit'], z],
+                [ws['x_min_limit'], ws['y_max_limit'], z],
+                [ws['x_max_limit'], ws['y_max_limit'], z],
+            ]
+
+            px, py = [], []
+            for pt in corners:
+                p = T_inv @ np.array([*pt, 1])
+                if p[2] <= 0:
+                    continue
+                px.append(float(fx * p[0] / p[2] + cx))
+                py.append(float(fy * p[1] / p[2] + cy))
+
+            if len(px) == 4:
+                img_w, img_h = ci.get('width', 1280), ci.get('height', 720)
+                # Intersect projected bbox with the image rect, then clamp w/h
+                # to >=0 so a fully off-image projection yields an empty (not
+                # negative) ROI rather than something that draws upside-down.
+                x0 = max(0.0, min(px))
+                y0 = max(0.0, min(py))
+                x1 = min(float(img_w), max(px))
+                y1 = min(float(img_h), max(py))
+                roi = {
+                    'x': x0,
+                    'y': y0,
+                    'w': max(0.0, x1 - x0),
+                    'h': max(0.0, y1 - y0),
+                }
+                self._state['workspace_roi'] = roi
+                self._roi_computed = True
+                self.get_logger().info(
+                    f'Workspace ROI: {roi}  (raw px={[round(v,1) for v in px]} '
+                    f'py={[round(v,1) for v in py]})'
+                )
+            else:
+                self.get_logger().warn('ROI projection: not all corners visible')
+        except Exception as e:
+            self.get_logger().warn(f'ROI computation failed: {e}')
+
+    def _on_camera_info(self, msg):
+        self._state['camera_info'] = {
+            'k': list(msg.k),
+            'width': msg.width,
+            'height': msg.height,
+        }
+
+    def _on_camera_image(self, msg):
+        """Cache camera image as base64 for transform tab (throttled by subscription depth=1)."""
+        if msg.width == 0 or msg.height == 0:
+            return
+        self._state['camera_image'] = {
+            'width': msg.width,
+            'height': msg.height,
+            'encoding': msg.encoding,
+            'step': msg.step,
+            'data': base64.b64encode(bytes(msg.data)).decode('ascii'),
+        }
+
+    def _on_depth_image(self, msg):
+        """Cache depth image as base64."""
+        if msg.width == 0 or msg.height == 0:
+            return
+        self._state['depth_image'] = {
+            'width': msg.width,
+            'height': msg.height,
+            'encoding': msg.encoding,
+            'step': msg.step,
+            'data': base64.b64encode(bytes(msg.data)).decode('ascii'),
+        }
+
+    def _on_diagnostics(self, msg):
+        statuses = []
+        for s in msg.status:
+            statuses.append({
+                'level': int.from_bytes(s.level, 'big') if isinstance(s.level, bytes) else int(s.level),
+                'name': s.name,
+                'message': s.message,
+                'values': {kv.key: kv.value for kv in s.values},
+            })
+        self._diagnostics = statuses
+
+    def _on_resource_snapshot(self, msg):
+        try:
+            self._resource_snapshot = json.loads(msg.data)
+        except Exception:
+            pass
+
+    def _on_capture_status(self, msg):
+        try:
+            self._capture_status = json.loads(msg.data)
+        except Exception:
+            pass
+
+    def _on_exercise_stats(self, msg):
+        try:
+            self._exercise_stats = json.loads(msg.data)
+        except Exception:
+            pass
+
+    def _on_exercise_state(self, msg):
+        self._state['exercise_state'] = msg.data
+
+    # --- Public accessors ---
+    def get_state(self):
+        """Return the current cached state dict."""
+        return dict(self._state)
+
+    def get_diagnostics(self):
+        return {
+            'diagnostics': self._diagnostics,
+            'snapshot': self._resource_snapshot,
+        }
+
+    def get_capture_status(self):
+        return self._capture_status
+
+    def set_capture_enabled(self, enabled, timeout=5.0):
+        """Call /image_capture_node/enable SetBool service."""
+        client = self.create_client(SetBool, '/image_capture_node/enable')
+        if not client.wait_for_service(timeout_sec=2.0):
+            self.destroy_client(client)
+            return {'success': False, 'message': 'image_capture_node not running'}
+        req = SetBool.Request()
+        req.data = enabled
+        future = client.call_async(req)
+        event = threading.Event()
+        future.add_done_callback(lambda _: event.set())
+        event.wait(timeout=timeout)
+        if future.done():
+            try:
+                result = future.result()
+                ret = {'success': result.success, 'message': result.message}
+            except Exception as e:
+                ret = {'success': False, 'message': str(e)}
+        else:
+            ret = {'success': False, 'message': 'Service call timed out'}
+        self.destroy_client(client)
+        return ret
+
+    def _get_trigger_client(self, service_name):
+        if service_name not in self._trigger_clients:
+            self._trigger_clients[service_name] = self.create_client(Trigger, service_name)
+        return self._trigger_clients[service_name]
+
+    def _get_move_client(self, service_name):
+        if service_name not in self._move_robot_clients:
+            self._move_robot_clients[service_name] = self.create_client(MoveRobot, service_name)
+        return self._move_robot_clients[service_name]
+
+    def _call_service_threadsafe(self, srv_type, srv_name, request, timeout=10.0):
+        """Call a ROS2 service from any thread using a dedicated temporary node + executor."""
+        import time
+        result_holder = [None, None]
+        call_done = threading.Event()
+
+        def _do_call():
+            try:
+                tmp_node = rclpy.create_node(f'_svc_{int(time.time()*1000) % 100000}')
+                tmp_client = tmp_node.create_client(srv_type, srv_name)
+                for _ in range(50):
+                    if tmp_client.service_is_ready():
+                        break
+                    time.sleep(0.1)
+                else:
+                    result_holder[1] = 'Service not available'
+                    tmp_node.destroy_node()
+                    call_done.set()
+                    return
+                future = tmp_client.call_async(request)
+                executor = SingleThreadedExecutor()
+                executor.add_node(tmp_node)
+                start = time.time()
+                while not future.done() and (time.time() - start) < timeout:
+                    executor.spin_once(timeout_sec=0.1)
+                if future.done():
+                    result_holder[0] = future.result()
+                else:
+                    result_holder[1] = 'Service call timed out'
+                executor.shutdown()
+                tmp_node.destroy_node()
+            except Exception as e:
+                result_holder[1] = str(e)
+            call_done.set()
+
+        t = threading.Thread(target=_do_call, daemon=True)
+        t.start()
+        call_done.wait(timeout=timeout + 5)
+        if result_holder[0] is not None:
+            return result_holder[0], None
+        return None, result_holder[1] or 'Service call timed out'
+
+    def call_trigger_service(self, service_name, timeout=10.0):
+        """Call a std_srvs/Trigger service and return the result dict."""
+        result, err = self._call_service_threadsafe(Trigger, service_name, Trigger.Request(), timeout)
+        if err:
+            return {'success': False, 'message': f'{service_name}: {err}'}
+        return {'success': result.success, 'message': result.message}
+
+    def call_move_robot_service(self, service_name, target_pose_dict, timeout=30.0):
+        """Call a cypick_msgs/MoveRobot service."""
+        if not _HAS_CYPICK_MSGS:
+            return {'success': False, 'message': 'cypick_msgs not available'}
+        req = MoveRobot.Request()
+        pose = PoseStamped()
+        pos = target_pose_dict.get('pose', {}).get('position', {})
+        ori = target_pose_dict.get('pose', {}).get('orientation', {})
+        pose.header.frame_id = target_pose_dict.get('header', {}).get('frame_id', '')
+        pose.pose.position.x = float(pos.get('x', 0))
+        pose.pose.position.y = float(pos.get('y', 0))
+        pose.pose.position.z = float(pos.get('z', 0))
+        pose.pose.orientation.x = float(ori.get('x', 0))
+        pose.pose.orientation.y = float(ori.get('y', 0))
+        pose.pose.orientation.z = float(ori.get('z', 0))
+        pose.pose.orientation.w = float(ori.get('w', 1))
+        req.target_pose = pose
+        result, err = self._call_service_threadsafe(MoveRobot, service_name, req, timeout)
+        if err:
+            return {'success': False, 'message': f'{service_name}: {err}'}
+        return {'success': result.success, 'message': result.message}
+
+    def call_best_pick_service(self, req_dict, timeout=15.0):
+        """Call cypick_msgs/BestPick service."""
+        if not _HAS_CYPICK_MSGS:
+            return {'success': False, 'message': 'cypick_msgs not available'}
+        req = BestPick.Request()
+        req.expected_width = float(req_dict.get('expected_width', 0))
+        req.expected_length = float(req_dict.get('expected_length', 0))
+        req.tolerance_pct = float(req_dict.get('tolerance_pct', 0))
+        req.units = str(req_dict.get('units', ''))
+        result, err = self._call_service_threadsafe(BestPick, '/get_best_pick', req, timeout)
+        if err:
+            return {'success': False, 'message': f'/get_best_pick: {err}'}
+        ret = {'success': result.success, 'message': result.message}
+        if result.success and result.detection:
+            d = result.detection
+            ret['detection'] = {
+                'class_id': d.class_id,
+                'confidence': d.confidence,
+                'rect_x': d.rect_x,
+                'rect_y': d.rect_y,
+                'rect_width': d.rect_width,
+                'rect_height': d.rect_height,
+                'center_x': d.center_x,
+                'center_y': d.center_y,
+                'depth': d.depth,
+                'flatness_score': d.flatness_score,
+                'normal_score': d.normal_score,
+                'base_x': d.base_x,
+                'base_y': d.base_y,
+                'base_z': d.base_z,
+                'physical_width': d.physical_width,
+                'physical_height': d.physical_height,
+            }
+        return ret
+
+    # --- ROS2 Parameter operations ---
+    def list_params(self, node_name, timeout=3.0):
+        """List all parameters on a running ROS2 node."""
+        srv_name = f'/{node_name}/list_parameters'
+        client = self.create_client(ListParameters, srv_name)
+        if not client.wait_for_service(timeout_sec=2.0):
+            self.destroy_client(client)
+            return {'success': False, 'error': f'Node {node_name} not reachable'}
+        req = ListParameters.Request()
+        future = client.call_async(req)
+        event = threading.Event()
+        future.add_done_callback(lambda _: event.set())
+        event.wait(timeout=timeout)
+        if future.done():
+            try:
+                result = future.result()
+                ret = {'success': True, 'names': list(result.result.names)}
+            except Exception as e:
+                ret = {'success': False, 'error': str(e)}
+        else:
+            ret = {'success': False, 'error': 'Timed out'}
+        self.destroy_client(client)
+        return ret
+
+    def get_params(self, node_name, param_names, timeout=3.0):
+        """Get parameter values from a running ROS2 node."""
+        srv_name = f'/{node_name}/get_parameters'
+        client = self.create_client(GetParameters, srv_name)
+        if not client.wait_for_service(timeout_sec=2.0):
+            self.destroy_client(client)
+            return {'success': False, 'error': f'Node {node_name} not reachable'}
+        req = GetParameters.Request()
+        req.names = param_names
+        future = client.call_async(req)
+        event = threading.Event()
+        future.add_done_callback(lambda _: event.set())
+        event.wait(timeout=timeout)
+        if future.done():
+            try:
+                result = future.result()
+                params = {}
+                for name, val in zip(param_names, result.values):
+                    if val.type == ParameterType.PARAMETER_BOOL:
+                        params[name] = val.bool_value
+                    elif val.type == ParameterType.PARAMETER_INTEGER:
+                        params[name] = val.integer_value
+                    elif val.type == ParameterType.PARAMETER_DOUBLE:
+                        params[name] = val.double_value
+                    elif val.type == ParameterType.PARAMETER_STRING:
+                        params[name] = val.string_value
+                    elif val.type == ParameterType.PARAMETER_STRING_ARRAY:
+                        params[name] = list(val.string_array_value)
+                    elif val.type == ParameterType.PARAMETER_INTEGER_ARRAY:
+                        params[name] = list(val.integer_array_value)
+                    elif val.type == ParameterType.PARAMETER_DOUBLE_ARRAY:
+                        params[name] = list(val.double_array_value)
+                    elif val.type == ParameterType.PARAMETER_BOOL_ARRAY:
+                        params[name] = list(val.bool_array_value)
+                    else:
+                        params[name] = None
+                ret = {'success': True, 'params': params}
+            except Exception as e:
+                ret = {'success': False, 'error': str(e)}
+        else:
+            ret = {'success': False, 'error': 'Timed out'}
+        self.destroy_client(client)
+        return ret
+
+    def set_params(self, node_name, params_dict, timeout=3.0):
+        """Set parameter values on a running ROS2 node.
+        params_dict: {name: value} where value is a Python scalar/list.
+        """
+        srv_name = f'/{node_name}/set_parameters'
+        client = self.create_client(SetParameters, srv_name)
+        if not client.wait_for_service(timeout_sec=2.0):
+            self.destroy_client(client)
+            return {'success': False, 'error': f'Node {node_name} not reachable'}
+        req = SetParameters.Request()
+        for name, value in params_dict.items():
+            p = Parameter()
+            p.name = name
+            pv = ParameterValue()
+            if isinstance(value, bool):
+                pv.type = ParameterType.PARAMETER_BOOL
+                pv.bool_value = value
+            elif isinstance(value, int):
+                pv.type = ParameterType.PARAMETER_INTEGER
+                pv.integer_value = value
+            elif isinstance(value, float):
+                pv.type = ParameterType.PARAMETER_DOUBLE
+                pv.double_value = value
+            elif isinstance(value, str):
+                pv.type = ParameterType.PARAMETER_STRING
+                pv.string_value = value
+            elif isinstance(value, list) and value and isinstance(value[0], str):
+                pv.type = ParameterType.PARAMETER_STRING_ARRAY
+                pv.string_array_value = value
+            elif isinstance(value, list) and value and isinstance(value[0], float):
+                pv.type = ParameterType.PARAMETER_DOUBLE_ARRAY
+                pv.double_array_value = value
+            elif isinstance(value, list) and value and isinstance(value[0], int):
+                pv.type = ParameterType.PARAMETER_INTEGER_ARRAY
+                pv.integer_array_value = value
+            else:
+                pv.type = ParameterType.PARAMETER_STRING
+                pv.string_value = str(value)
+            p.value = pv
+            req.parameters.append(p)
+        future = client.call_async(req)
+        event = threading.Event()
+        future.add_done_callback(lambda _: event.set())
+        event.wait(timeout=timeout)
+        if future.done():
+            try:
+                result = future.result()
+                failed = []
+                for i, r in enumerate(result.results):
+                    if not r.successful:
+                        failed.append({'name': list(params_dict.keys())[i], 'reason': r.reason})
+                if failed:
+                    ret = {'success': False, 'error': 'Some params failed', 'failed': failed}
+                else:
+                    ret = {'success': True}
+            except Exception as e:
+                ret = {'success': False, 'error': str(e)}
+        else:
+            ret = {'success': False, 'error': 'Timed out'}
+        self.destroy_client(client)
+        return ret
+
+
+# Global reference to the bridge node
+_bridge_node = None
+_bridge_executor = None
+
+
+def _start_ros2_bridge():
+    """Initialize rclpy and spin the bridge node in a daemon thread."""
+    global _bridge_node, _bridge_executor
+
+    rclpy.init()
+    _bridge_node = DashboardBridge()
+    _bridge_executor = SingleThreadedExecutor()
+    _bridge_executor.add_node(_bridge_node)
+
+    def spin():
+        try:
+            _bridge_executor.spin()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=spin, daemon=True)
+    t.start()
+    print('[ROS2] DashboardBridge node started in background thread')
+
+
+# ============================================================
+# FLASK APP
+# ============================================================
+
+@app.after_request
+def add_cors(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+    return response
+
+
+# --- Serve dashboard ---
+@app.route('/')
+def index():
+    return send_file(str(DASHBOARD_HTML))
+
+
+@app.route('/picks')
+def picks_page():
+    return send_file(str(PICKS_HTML_FILE))
+
+
+@app.route('/stats')
+def stats_page():
+    return send_file(str(STATS_HTML_FILE))
+
+
+@app.route('/api/upload-config')
+def api_upload_config():
+    """Expose upload server URL to the HTML pages."""
+    return jsonify(upload_server_url=UPLOAD_SERVER_URL)
+
+
+@app.route('/api/upload-proxy/<path:subpath>', methods=['GET'])
+def upload_proxy(subpath):
+    """Proxy GET requests to the upload server (for browser-origin CORS)."""
+    try:
+        import requests as _r
+        r = _r.get(f'{UPLOAD_SERVER_URL}/{subpath}',
+                   params=request.args, timeout=10)
+        return Response(r.content, status=r.status_code,
+                        mimetype=r.headers.get('Content-Type', 'application/json'))
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 502
+
+
+@app.route('/tf_publisher')
+def tf_publisher():
+    return send_file(str(Path(__file__).parent / 'tf_publisher.html'))
+
+
+# --- URDF and mesh file serving for 3D viewer ---
+@app.route('/ur10e.urdf')
+def serve_urdf():
+    return send_file(str(Path(__file__).parent / 'ur10e.urdf'))
+
+
+@app.route('/meshes/<path:filepath>')
+def serve_meshes(filepath):
+    return send_file(str(Path(__file__).parent / 'meshes' / filepath))
+
+
+# --- ROS2 State endpoint ---
+@app.route('/api/ros/state', methods=['GET'])
+def get_ros_state():
+    if _bridge_node is None:
+        return jsonify(connected=False, error='ROS2 bridge not initialized'), 503
+    state = _bridge_node.get_state()
+    # Don't include large binary data in the state poll - those have their own endpoints
+    state.pop('observation', None)
+    state.pop('camera_image', None)
+    state.pop('depth_image', None)
+    state['connected'] = True
+    state['last_update'] = _bridge_node._last_update
+    return jsonify(state)
+
+
+# --- Observation endpoint (separate due to large payload) ---
+@app.route('/api/ros/observation', methods=['GET'])
+def get_ros_observation():
+    if _bridge_node is None:
+        return jsonify(connected=False), 503
+    obs = _bridge_node._state.get('observation')
+    if obs is None:
+        return jsonify(available=False)
+    return jsonify(available=True, **obs)
+
+
+# --- Camera image endpoint for transform tab ---
+@app.route('/api/ros/camera_image', methods=['GET'])
+def get_ros_camera_image():
+    if _bridge_node is None:
+        return jsonify(connected=False), 503
+    img = _bridge_node._state.get('camera_image')
+    if img is None:
+        return jsonify(available=False)
+    return jsonify(available=True, **img)
+
+
+# --- ArUco marker detection (returns marker center pixel for reticle overlay) ---
+_ARUCO_DETECTOR = None
+def _get_aruco_detector():
+    global _ARUCO_DETECTOR
+    if _ARUCO_DETECTOR is None:
+        import cv2  # lazy import — keeps server light if cv2 unavailable
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        params = cv2.aruco.DetectorParameters()
+        params.minMarkerPerimeterRate = 0.02
+        params.maxMarkerPerimeterRate = 4.0
+        params.polygonalApproxAccuracyRate = 0.08
+        params.perspectiveRemoveIgnoredMarginPerCell = 0.2
+        params.errorCorrectionRate = 0.6
+        _ARUCO_DETECTOR = cv2.aruco.ArucoDetector(dictionary, params)
+    return _ARUCO_DETECTOR
+
+@app.route('/api/ros/aruco_marker', methods=['GET'])
+def get_aruco_marker():
+    """Detect ArUco marker (ID 0) in the latest cached camera image and
+    return its center pixel + corner pixels for reticle overlay."""
+    if _bridge_node is None:
+        return jsonify(connected=False), 503
+    img = _bridge_node._state.get('camera_image')
+    if img is None:
+        return jsonify(available=False)
+    try:
+        import cv2
+        import numpy as np
+        raw = base64.b64decode(img['data'])
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(img['height'], img['width'], -1)
+        # Convert to BGR if needed (RealSense color is rgb8)
+        if img['encoding'] == 'rgb8':
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        else:
+            bgr = arr
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        detector = _get_aruco_detector()
+        corners, ids, _ = detector.detectMarkers(gray)
+        if ids is None or 0 not in ids.flatten():
+            return jsonify(available=True, detected=False,
+                           width=img['width'], height=img['height'])
+        idx = int(np.where(ids.flatten() == 0)[0][0])
+        c = corners[idx].reshape(-1, 2)
+        cx = float(c[:, 0].mean())
+        cy = float(c[:, 1].mean())
+        return jsonify(available=True, detected=True,
+                       width=img['width'], height=img['height'],
+                       center=[cx, cy],
+                       corners=c.tolist())
+    except Exception as e:
+        return jsonify(available=True, detected=False, error=str(e))
+
+
+# --- Depth image endpoint ---
+@app.route('/api/ros/depth_image', methods=['GET'])
+def get_ros_depth_image():
+    if _bridge_node is None:
+        return jsonify(connected=False), 503
+    img = _bridge_node._state.get('depth_image')
+    if img is None:
+        return jsonify(available=False)
+    return jsonify(available=True, **img)
+
+
+# --- Diagnostics endpoint ---
+@app.route('/api/ros/diagnostics', methods=['GET'])
+def get_ros_diagnostics():
+    if _bridge_node is None:
+        return jsonify(connected=False), 503
+    return jsonify(_bridge_node.get_diagnostics())
+
+
+# --- Service call endpoints ---
+@app.route('/api/ros/service/trigger', methods=['POST', 'OPTIONS'])
+def call_trigger():
+    if request.method == 'OPTIONS':
+        return '', 204
+    if _bridge_node is None:
+        return jsonify(success=False, message='ROS2 bridge not initialized'), 503
+    data = request.get_json(silent=True) or {}
+    service_name = data.get('service', '')
+    if not service_name:
+        return jsonify(success=False, message='Missing service name'), 400
+    result = _bridge_node.call_trigger_service(service_name)
+    return jsonify(result)
+
+
+@app.route('/api/ros/service/move_robot', methods=['POST', 'OPTIONS'])
+def call_move_robot():
+    if request.method == 'OPTIONS':
+        return '', 204
+    if _bridge_node is None:
+        return jsonify(success=False, message='ROS2 bridge not initialized'), 503
+    data = request.get_json(silent=True) or {}
+    service_name = data.get('service', '')
+    target_pose = data.get('target_pose', {})
+    if not service_name:
+        return jsonify(success=False, message='Missing service name'), 400
+    wait = data.get('wait', False)
+    result = _bridge_node.call_move_robot_service(service_name, target_pose)
+    if wait and result.get('success'):
+        # Wait for motion to complete: robot_moving goes True then False
+        import time
+        t0 = time.time()
+        started = False
+        timeout = data.get('timeout', 60)
+        while time.time() - t0 < timeout:
+            state = _bridge_node._state
+            moving = state.get('robot_moving')
+            if moving:
+                started = True
+            elif started:
+                result['message'] = f'Motion complete ({time.time() - t0:.1f}s)'
+                break
+            time.sleep(0.1)
+    return jsonify(result)
+
+
+@app.route('/api/ros/service/best_pick', methods=['POST', 'OPTIONS'])
+def call_best_pick():
+    if request.method == 'OPTIONS':
+        return '', 204
+    if _bridge_node is None:
+        return jsonify(success=False, message='ROS2 bridge not initialized'), 503
+    data = request.get_json(silent=True) or {}
+    # Clear cached detections so a new pick request starts fresh.
+    obs = _bridge_node._state.get('observation')
+    if obs:
+        obs['detections'] = []
+    result = _bridge_node.call_best_pick_service(data)
+    return jsonify(result)
+
+
+# --- Config endpoints (unified system_config.yaml) ---
+@app.route('/api/config', methods=['GET'])
+def get_config():
+    """Read the unified system_config.yaml."""
+    if not SYSTEM_CONFIG_FILE.exists():
+        return jsonify(success=False, error='system_config.yaml not found'), 404
+    return jsonify(name='system_config', content=SYSTEM_CONFIG_FILE.read_text())
+
+
+@app.route('/api/config', methods=['PUT', 'OPTIONS'])
+def put_config():
+    """Write the unified system_config.yaml (with backup)."""
+    if request.method == 'OPTIONS':
+        return '', 204
+    data = request.get_json(silent=True) or {}
+    content = data.get('content', '')
+    if not content.strip():
+        return jsonify(success=False, error='Empty content'), 400
+    try:
+        yaml.safe_load(content)
+    except yaml.YAMLError as e:
+        return jsonify(success=False, error=f'Invalid YAML: {e}'), 400
+    # Backup
+    if SYSTEM_CONFIG_FILE.exists():
+        bak = CONFIG_DIR / 'system_config.yaml.bak'
+        bak.write_text(SYSTEM_CONFIG_FILE.read_text())
+    SYSTEM_CONFIG_FILE.write_text(content)
+    # Push updated params to running nodes
+    _push_config_to_nodes()
+    return jsonify(success=True)
+
+
+def _push_config_to_nodes():
+    """Read system_config.yaml and push params to all running nodes."""
+    if _bridge_node is None:
+        return
+    try:
+        full = yaml.safe_load(SYSTEM_CONFIG_FILE.read_text())
+        params = full.get('/**', {}).get('ros__parameters', full) if '/**' in full else full
+    except Exception:
+        return
+
+    def flatten(d, prefix=''):
+        out = {}
+        for k, v in d.items():
+            key = f'{prefix}{k}' if prefix else k
+            if isinstance(v, dict):
+                out.update(flatten(v, key + '.'))
+            else:
+                out[key] = v
+        return out
+
+    flat = flatten(params)
+
+    # Map config sections to the nodes that use them
+    node_param_prefixes = {
+        'robot_server_node': ['robot_motion.', 'workspace.', 'waypoints.', 'search.', 'size_gate.', 'io_pins.', 'urscript_gen.'],
+        'best_pick_server': ['workspace.', 'robot_motion.end_effector_width'],
+        'detection_server': ['detection_server.', 'workspace.'],
+    }
+
+    import threading
+    def push(node, node_params):
+        try:
+            _bridge_node.set_params(node, node_params, timeout=3.0)
+        except Exception:
+            pass
+
+    for node, prefixes in node_param_prefixes.items():
+        node_params = {}
+        for key, val in flat.items():
+            if any(key.startswith(p) or key == p for p in prefixes):
+                node_params[key] = val
+        if node_params:
+            threading.Thread(target=push, args=(node, node_params), daemon=True).start()
+
+
+# --- Parsed system config as JSON (for dashboard teach tab and 3D viewer) ---
+@app.route('/api/config/system', methods=['GET'])
+def get_config_system():
+    """Read system_config.yaml and return the ros__parameters section as JSON."""
+    if not SYSTEM_CONFIG_FILE.exists():
+        return jsonify(success=False, error='system_config.yaml not found'), 404
+    try:
+        full = yaml.safe_load(SYSTEM_CONFIG_FILE.read_text())
+        params = full.get('/**', {}).get('ros__parameters', full) if '/**' in full else full
+        return jsonify(success=True, params=params)
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 500
+
+
+@app.route('/api/config/system', methods=['PATCH', 'OPTIONS'])
+def patch_config_system():
+    """Merge individual dotted keys into system_config.yaml.
+
+    Body: {"params": {"workspace.x_min_limit": 0.1, "waypoints.home_pose_x": 0.3, ...}}
+    Dotted keys map to nested YAML under /**/ros__parameters.
+    """
+    if request.method == 'OPTIONS':
+        return '', 204
+    data = request.get_json(silent=True) or {}
+    patches = data.get('params', {})
+    if not patches:
+        return jsonify(success=False, error='No params provided'), 400
+    try:
+        full = yaml.safe_load(SYSTEM_CONFIG_FILE.read_text())
+        params = full.get('/**', {}).get('ros__parameters', full) if '/**' in full else full
+        for dotted_key, value in patches.items():
+            keys = dotted_key.split('.')
+            d = params
+            for k in keys[:-1]:
+                if k not in d:
+                    d[k] = {}
+                d = d[k]
+            d[keys[-1]] = value
+        # Backup
+        bak = CONFIG_DIR / 'system_config.yaml.bak'
+        bak.write_text(SYSTEM_CONFIG_FILE.read_text())
+        SYSTEM_CONFIG_FILE.write_text(yaml.dump(full, default_flow_style=False))
+        _push_config_to_nodes()
+        return jsonify(success=True)
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 500
+
+
+# --- Backwards compat: old /api/config/<name> still works for system_config ---
+@app.route('/api/config/<name>', methods=['GET'])
+def get_config_compat(name):
+    if name in ('system_config', 'system'):
+        return get_config_system()
+    return jsonify(success=False, error=f'Legacy config "{name}" removed. Use system_config.'), 400
+
+
+@app.route('/api/config/<name>', methods=['PUT', 'OPTIONS'])
+def put_config_compat(name):
+    if request.method == 'OPTIONS':
+        return '', 204
+    if name in ('system_config', 'system'):
+        return put_config()
+    return jsonify(success=False, error=f'Legacy config "{name}" removed. Use system_config.'), 400
+
+
+# --- ROS2 Parameter endpoints ---
+@app.route('/api/params/<node_name>', methods=['GET'])
+def get_node_params(node_name):
+    """List all parameters on a running node, or get specific ones via ?names=a,b,c."""
+    names = request.args.get('names', '')
+    if names:
+        param_names = [n.strip() for n in names.split(',') if n.strip()]
+        result = _bridge_node.get_params(node_name, param_names)
+    else:
+        result = _bridge_node.list_params(node_name)
+    return jsonify(result)
+
+
+@app.route('/api/params/<node_name>', methods=['PUT', 'OPTIONS'])
+def set_node_params(node_name):
+    """Set parameters on a running node. Body: {"params": {"name": value, ...}}."""
+    if request.method == 'OPTIONS':
+        return '', 204
+    data = request.get_json(silent=True) or {}
+    params = data.get('params', {})
+    if not params:
+        return jsonify(success=False, error='No params provided'), 400
+    result = _bridge_node.set_params(node_name, params)
+    return jsonify(result)
+
+
+# --- Exercise mode endpoints ---
+@app.route('/api/exercise/stats', methods=['GET'])
+def exercise_stats():
+    """Get exercise mode stats."""
+    stats = _bridge_node._exercise_stats
+    if stats is None:
+        return jsonify(success=True, running=False, successful_picks=0,
+                       failed_picks=0, run_time_secs=0, mean_pick_time_secs=0, phase='IDLE')
+    return jsonify(success=True, **stats)
+
+
+@app.route('/api/exercise/start', methods=['POST', 'OPTIONS'])
+def exercise_start():
+    """Start exercise mode via ROS service."""
+    if request.method == 'OPTIONS':
+        return '', 204
+    result = _bridge_node.call_trigger_service('/exercise/start')
+    return jsonify(result)
+
+
+@app.route('/api/exercise/stop', methods=['POST', 'OPTIONS'])
+def exercise_stop():
+    """Stop exercise mode via ROS service."""
+    if request.method == 'OPTIONS':
+        return '', 204
+    result = _bridge_node.call_trigger_service('/exercise/stop')
+    return jsonify(result)
+
+
+@app.route('/api/exercise/reset', methods=['POST', 'OPTIONS'])
+def exercise_reset():
+    """Reset exercise stats via ROS service."""
+    if request.method == 'OPTIONS':
+        return '', 204
+    result = _bridge_node.call_trigger_service('/exercise/reset_stats')
+    return jsonify(result)
+
+
+# --- Capture mode endpoints ---
+@app.route('/api/capture/status', methods=['GET'])
+def capture_status():
+    """Get image capture node status."""
+    status = _bridge_node.get_capture_status()
+    if status is None:
+        return jsonify(success=False, error='No status from image_capture_node')
+    return jsonify(success=True, **status)
+
+
+@app.route('/api/capture/enable', methods=['POST', 'OPTIONS'])
+def capture_enable():
+    """Enable or disable capture mode. Body: {"enabled": true/false}."""
+    if request.method == 'OPTIONS':
+        return '', 204
+    data = request.get_json(silent=True) or {}
+    enabled = data.get('enabled', False)
+    result = _bridge_node.set_capture_enabled(bool(enabled))
+    return jsonify(result)
+
+
+# --- Node endpoints ---
+@app.route('/api/nodes', methods=['GET'])
+def list_nodes():
+    # Get running ROS2 nodes
+    running = []
+    try:
+        result = subprocess.run(
+            ['/bin/bash', '-c', f'{ROS_SETUP} && ros2 node list'],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode == 0:
+            running = [n.strip() for n in result.stdout.strip().split('\n') if n.strip()]
+    except Exception:
+        pass
+
+    # Build managed status
+    node_status = {}
+    for name in KNOWN_NODES:
+        info = managed.get(name)
+        if info and info['proc'].poll() is None:
+            node_status[name] = {'status': 'running', 'pid': info['proc'].pid, 'managed': True}
+        else:
+            # Check if the node name appears in ros2 node list
+            ros_name = NODE_ROS_NAMES.get(name, name)
+            found = any(ros_name in n or name in n for n in running)
+            if found:
+                node_status[name] = {'status': 'running', 'pid': None, 'managed': False}
+            else:
+                node_status[name] = {'status': 'stopped', 'pid': None, 'managed': False}
+                # Clean up dead managed process
+                if name in managed:
+                    del managed[name]
+
+    return jsonify(running_nodes=running, nodes=node_status)
+
+
+def _stdout_reader(name, proc):
+    """Background thread to read subprocess stdout into log deque."""
+    log_buf = managed[name]['log']
+    try:
+        for line in iter(proc.stdout.readline, ''):
+            if not line:
+                break
+            ts = datetime.now().strftime('%H:%M:%S')
+            log_buf.append(f'[{ts}] [{name}] {line.rstrip()}')
+    except Exception:
+        pass
+
+
+@app.route('/api/nodes/start', methods=['POST', 'OPTIONS'])
+def start_node():
+    if request.method == 'OPTIONS':
+        return '', 204
+    data = request.get_json(silent=True) or {}
+    name = data.get('node', '')
+    if name not in KNOWN_NODES:
+        return jsonify(success=False, error=f'Unknown node: {name}'), 400
+    # Check if already running (dashboard-managed)
+    if name in managed and managed[name]['proc'].poll() is None:
+        return jsonify(success=False, error=f'{name} already running (pid {managed[name]["proc"].pid})'), 400
+    # Check if already running in the ROS graph (started by anything else,
+    # e.g. start_background.sh). The dashboard is not the source of truth
+    # for which nodes are alive — the ROS graph is.
+    try:
+        result = subprocess.run(
+            ['/bin/bash', '-c', f'{ROS_SETUP} && ros2 node list'],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode == 0:
+            running = [n.strip() for n in result.stdout.strip().split('\n') if n.strip()]
+            ros_name = NODE_ROS_NAMES.get(name, name)
+            if any(ros_name in n or name in n for n in running):
+                return jsonify(success=False, error=f'{name} already running in ROS graph (not dashboard-managed)'), 400
+    except Exception:
+        pass
+
+    try:
+        proc = subprocess.Popen(
+            ['/bin/bash', '-c', _node_run_cmd(name)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            preexec_fn=os.setsid
+        )
+        managed[name] = {'proc': proc, 'log': deque(maxlen=1000), 'thread': None}
+        t = threading.Thread(target=_stdout_reader, args=(name, proc), daemon=True)
+        managed[name]['thread'] = t
+        t.start()
+        return jsonify(success=True, pid=proc.pid)
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 500
+
+
+@app.route('/api/nodes/stop', methods=['POST', 'OPTIONS'])
+def stop_node():
+    if request.method == 'OPTIONS':
+        return '', 204
+    data = request.get_json(silent=True) or {}
+    name = data.get('node', '')
+    if name not in KNOWN_NODES:
+        return jsonify(success=False, error=f'Unknown node: {name}'), 400
+
+    info = managed.get(name)
+    if info and info['proc'].poll() is None:
+        pgid = None
+        try:
+            pgid = os.getpgid(info['proc'].pid)
+        except Exception:
+            pass
+
+        def _signal(sig):
+            if pgid:
+                try:
+                    os.killpg(pgid, sig)
+                    return
+                except Exception:
+                    pass
+            try:
+                info['proc'].send_signal(sig)
+            except Exception:
+                pass
+
+        # Phase 1: SIGINT — rclpy's registered signal handler triggers a
+        # graceful executor shutdown which deregisters DDS endpoints cleanly.
+        # This is the same path as Ctrl-C in a terminal, and is what prevents
+        # the publisher_count=0 / discovery-cache rot we get from hard kills.
+        _signal(signal.SIGINT)
+        try:
+            info['proc'].wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            # Phase 2: SIGTERM — for nodes that don't catch SIGINT (rare but
+            # possible for non-rclpy children, e.g. shell wrappers).
+            _signal(signal.SIGTERM)
+            try:
+                info['proc'].wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                # Phase 3: SIGKILL — last resort. DDS will leak ~5s of ghost
+                # state in the discovery cache when this branch is taken.
+                _signal(signal.SIGKILL)
+                try:
+                    info['proc'].wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        if name in managed:
+            del managed[name]
+        return jsonify(success=True)
+    else:
+        # Fallback for nodes the dashboard didn't spawn (e.g. start_background.sh).
+        # Mirror the SIGINT → SIGTERM → SIGKILL escalation used above so rclpy
+        # gets a chance to deregister DDS endpoints cleanly and we don't leave
+        # ~5s of ghost state in the discovery cache.
+        pat = _node_kill_pattern(name)
+        def _pkill(sig_flag):
+            try:
+                subprocess.run(
+                    ['/bin/bash', '-c', f'pkill {sig_flag} -f "{pat}"'],
+                    timeout=5
+                )
+            except Exception:
+                pass
+        def _still_alive():
+            try:
+                r = subprocess.run(
+                    ['/bin/bash', '-c', f'pgrep -f "{pat}"'],
+                    capture_output=True, timeout=3
+                )
+                return r.returncode == 0
+            except Exception:
+                return False
+        # Phase 1: SIGINT
+        _pkill('-INT')
+        for _ in range(16):  # up to 8s
+            time.sleep(0.5)
+            if not _still_alive():
+                break
+        # Phase 2: SIGTERM
+        if _still_alive():
+            _pkill('-TERM')
+            for _ in range(6):  # up to 3s
+                time.sleep(0.5)
+                if not _still_alive():
+                    break
+        # Phase 3: SIGKILL
+        if _still_alive():
+            _pkill('-KILL')
+        if name in managed:
+            del managed[name]
+        return jsonify(success=True)
+
+
+# --- Log endpoint ---
+@app.route('/api/logs', methods=['GET'])
+def get_logs():
+    max_lines = min(int(request.args.get('lines', 200)), 2000)
+    filt = request.args.get('filter', '').strip()
+    lines = []
+
+    # 1. Collect from managed process logs
+    for name, info in managed.items():
+        lines.extend(info['log'])
+
+    # 2. Collect from node log files in /tmp
+    node_logs = [
+        'realsense', 'static_tf', 'rosbridge', 'detection_server',
+        'system_monitor', 'robot_server', 'best_pick_server',
+        'api_node', 'line_item', 'web_server',
+    ]
+    for name in node_logs:
+        log_path = Path(f'/tmp/{name}.log')
+        try:
+            if log_path.exists():
+                tail = log_path.read_text().strip().split('\n')[-100:]
+                lines.extend(tail)
+        except Exception:
+            pass
+
+    # 3. Collect from latest ROS log dir
+    try:
+        # Check root-level .log files
+        for log_file in sorted(ROS_LOG_DIR.glob('*.log'), key=lambda f: f.stat().st_mtime, reverse=True)[:10]:
+            try:
+                tail = log_file.read_text().strip().split('\n')[-100:]
+                lines.extend(tail)
+            except Exception:
+                pass
+        # Check subdirectories
+        log_dirs = sorted([d for d in ROS_LOG_DIR.iterdir() if d.is_dir()], key=lambda d: d.name, reverse=True)
+        if log_dirs:
+            latest = log_dirs[0]
+            for log_file in latest.glob('*.log'):
+                try:
+                    tail = log_file.read_text().strip().split('\n')[-100:]
+                    lines.extend(tail)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # Apply filter
+    if filt:
+        filt_lower = filt.lower()
+        lines = [l for l in lines if filt_lower in l.lower()]
+
+    # Sort and limit
+    lines = lines[-max_lines:]
+    return jsonify(lines=lines)
+
+
+# --- Transform persistence (reads/writes camera_transform section in system_config.yaml) ---
+
+def _read_transform_from_config():
+    """Read the camera_transform section from system_config.yaml."""
+    if not SYSTEM_CONFIG_FILE.exists():
+        return None
+    try:
+        full = yaml.safe_load(SYSTEM_CONFIG_FILE.read_text())
+        # Navigate through the ROS2 param YAML structure
+        params = full.get('/**', {}).get('ros__parameters', full) if '/**' in full else full
+        return params.get('camera_transform', None)
+    except Exception:
+        return None
+
+
+def _write_transform_to_config(tf_data):
+    """Update the camera_transform section in system_config.yaml."""
+    if not SYSTEM_CONFIG_FILE.exists():
+        return False
+    try:
+        content = SYSTEM_CONFIG_FILE.read_text()
+        full = yaml.safe_load(content)
+        full['/**']['ros__parameters']['camera_transform'] = tf_data
+        # Backup
+        bak = CONFIG_DIR / 'system_config.yaml.bak'
+        bak.write_text(content)
+        SYSTEM_CONFIG_FILE.write_text(yaml.dump(full, default_flow_style=False, sort_keys=False))
+        return True
+    except Exception:
+        return False
+
+
+@app.route('/api/transform', methods=['GET'])
+def get_transform():
+    data = _read_transform_from_config()
+    if data is None:
+        return jsonify(success=False, error='No camera_transform in config')
+    return jsonify(success=True, transform=data)
+
+
+@app.route('/api/transform', methods=['PUT', 'OPTIONS'])
+def put_transform():
+    if request.method == 'OPTIONS':
+        return '', 204
+    data = request.get_json(silent=True) or {}
+    required = ['x', 'y', 'z', 'yaw', 'pitch', 'roll', 'frame_id', 'child_frame_id']
+    if not all(k in data for k in required):
+        return jsonify(success=False, error='Missing fields'), 400
+    tf = {k: data[k] for k in required}
+    if _write_transform_to_config(tf):
+        return jsonify(success=True)
+    return jsonify(success=False, error='Failed to write config'), 500
+
+
+if __name__ == '__main__':
+    print('CyPick Dashboard Server starting on http://0.0.0.0:8080')
+    print(f'Config:     {SYSTEM_CONFIG_FILE}')
+    print(f'Dashboard:  {DASHBOARD_HTML}')
+    _start_ros2_bridge()
+    app.run(host='0.0.0.0', port=8080, debug=False)

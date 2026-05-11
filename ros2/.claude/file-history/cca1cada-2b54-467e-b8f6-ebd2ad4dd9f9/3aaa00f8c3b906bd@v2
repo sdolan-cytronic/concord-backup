@@ -1,0 +1,32 @@
+---
+name: Autobag depth/Z calibration debug session
+description: In-progress debugging of bin-pick floor rejections; suspected ~40mm camera Z extrinsic bias
+type: project
+---
+
+Session paused 2026-04-07. Picking up debugging why thin items in the bin are being rejected for Z below floor.
+
+**Setup:** floor=-0.01 in system_config.yaml (set to bin bottom). Ceiling updated this session from 0.4 to 0.32 (top of bin = 13" above floor). Pushed live via `ros2 param set /best_pick_server workspace.ceiling 0.32` (no node restart yet).
+
+**Fixes already shipped this session:**
+- `detection_server_node.py` ~L431: replaced single-pixel depth lookup with 7×7 patch, valid range 0.2–2.0 m (kills 65535 sentinel + sub-200 mm noise), require ≥30% valid pixels, take 20th-percentile depth (robust "top of item" for flexible items).
+- `web/server.py` `_on_observation`: preserves last non-empty detections so the 2 Hz live feed doesn't clobber detections from `detection_callback`.
+- `web/server.py` `/api/ros/service/best_pick`: clears cached detections at start of each pick request.
+- `web/dashboard.html` L1452: hardcoded `_safetyLimits` updated to floor=-0.01, ceiling=0.32 (was -0.204/0.5 — totally stale, why nothing rendered red).
+- `web/dashboard.html` `callBestPick`: clears `lastObsDetections` at start of new request.
+- Detection server, web server, and best_pick_server all restarted with new code.
+
+**Why: ** spurious detections at Z=0.412 (above ceiling) and Z=-0.072 (below floor) were 65535 "no return" depth pixels back-projected. After the patch they vanished — only the real item remains.
+
+**How to apply:** the dashboard's `_safetyLimits` is hardcoded; if floor/ceiling change in yaml, update both places.
+
+**Outstanding issue (where we stopped):** after all fixes, the real item still detects consistently at Z ≈ -0.022 (3 mm jitter, very stable), which is ~12 mm below floor. Item is 3–5 cm thick sitting flat on bin floor — top should read ~+0.020. Net error ≈ 42 mm low. Suspects:
+1. **Camera Z extrinsic bias ~4 cm low** (most likely). Standing memory notes ArUco calibration only validates X/Y/Z translation, never rotation — a tilt would produce position-dependent Z error.
+2. Floor value wrong (jogged to lip not interior).
+
+**Next step user is doing:** driving the robot to the bin floor manually to read live TCP Z and compare against `floor: -0.01`. Then we can decide between: re-running the floor calibration, or fixing camera extrinsic Z bias.
+
+**Useful artifacts:**
+- `/home/ros2/autobag/grab_depth.py` — standalone tool, grabs one frame from `/camera/camera/aligned_depth_to_color/image_raw` (RELIABLE+TRANSIENT_LOCAL QoS), saves npy + 16-bit PNG + colormap PNG to `/home/ros2/autobag/depth_debug/`, prints stats. Run with `python3 -u` (buffering swallows output otherwise).
+- Last depth stats: 720×1280, 17.3% invalid, valid range 488–65535 mm, median 1117 mm.
+- `auto_pick.py` is in `/home/ros2/autobag/web/`, run as `python3 -u auto_pick.py 1` from that dir (uses localhost:8080 web API).

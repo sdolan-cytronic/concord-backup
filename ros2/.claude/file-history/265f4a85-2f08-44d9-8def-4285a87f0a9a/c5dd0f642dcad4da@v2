@@ -1,0 +1,229 @@
+# CyPick Picker Node Design
+
+## Overview
+
+A new ROS2 node that replaces both `auto_pick.py` (command line) and `line_item` v1/v2 (ROS state machine) with a single, simpler node that handles picking, error reporting, and manual recovery.
+
+## How It Runs
+
+The node runs continuously as a ROS2 process. It does nothing until it receives a pick request via its `/pick` service.
+
+```
+ros2 run cypick picker --ros-args --params-file system_config.yaml
+```
+
+## Two Ways to Start a Pick
+
+### 1. Command Line (standalone, no WMS)
+
+```bash
+# Pick 5 items
+ros2 service call /pick cypick_msgs/srv/LineItem "{quantity: 5}"
+
+# Pick 1 item with size gate
+ros2 service call /pick cypick_msgs/srv/LineItem "{quantity: 1, expected_width: 100, expected_length: 80, units: 'mm', tolerance_pct: 10}"
+```
+
+### 2. WMS (through api_node, same as today)
+
+```
+WMS --POST /api/line_item--> api_node --ROS srv /pick--> picker node
+```
+
+api_node just changes which service it calls — `/pick` instead of `/line_item`. Everything else stays the same.
+
+## Pick Cycle
+
+The pick flow is linear, not a large state machine. States are used for publishing status, not for driving logic.
+
+```
+IDLE
+  │
+  ├── receive /pick service call (quantity, sku, dimensions, etc.)
+  │
+  ├── if require_bin_present: wait for /bin_present == true
+  │
+  ├── LOOP (for each item in quantity):
+  │     │
+  │     ├── set andon GREEN
+  │     ├── publish state: DETECTING
+  │     ├── call /get_best_pick
+  │     │     └── if no detection → report_error(BIN_EMPTY) → fixed: retry / abort: stop
+  │     │
+  │     ├── apply PICK_OFFSET, check workspace bounds
+  │     │
+  │     ├── publish state: PICKING
+  │     ├── call /robot_arm_move_from_home_to_bin_pick (1st) or
+  │     │        /robot_arm_move_from_tote_thru_home_to_pick_from_bin (2nd+)
+  │     │
+  │     ├── check grip
+  │     │     └── if no grip → retract to home → report_error(DROP) → fixed: retry / abort: stop
+  │     │
+  │     ├── publish state: TRANSPORTING
+  │     ├── call /robot_arm_move_from_bin_thru_home_to_tote
+  │     │
+  │     ├── check grip
+  │     │     └── if lost → report_error(DROP) → fixed: retry / abort: stop
+  │     │
+  │     ├── publish state: DROPPING
+  │     ├── call /robot_arm_drop_item
+  │     │
+  │     ├── if last item AND autobagger_mode:
+  │     │     ├── publish state: BAGGING
+  │     │     └── call /robot_arm_cycle_autobagger
+  │     │           └── if error → report_error(AUTOBAGGER) → fixed: retry / abort: stop
+  │     │
+  │     ├── increment pick count
+  │     └── next item (pick from tote side now)
+  │
+  ├── call /robot_arm_move_from_tote_to_home_position (or home if last was from bin)
+  ├── if WMS mode: call wms_close_bin
+  ├── publish state: IDLE
+  └── return service response (success, picks_completed, message)
+```
+
+## Error Handling
+
+All errors follow the same flow (from error-handling-design.md):
+
+1. Robot moves to safe position
+2. Andon goes RED + BUZZER
+3. POST to upload server `/api/events` (blocks until operator responds)
+4. Operator presses **Fixed** or **Abort** on the operator page
+5. Fixed → resume, Abort → WMS close_bin + stop
+
+## Manual Recovery: Reset to Home
+
+### The Problem
+
+Sometimes the robot gets stuck — the state machine says one thing but the physical robot is somewhere else. URScript may have faulted, a service call may have timed out, or the node was restarted while the robot was mid-motion.
+
+### The Solution
+
+A `/picker/reset` service that forces the robot back to a known safe state, regardless of what the node thinks is happening.
+
+### What Reset Does
+
+1. **Cancel any active pick** — if a `/pick` service call is in progress, it returns early with `success=false, message="reset"`
+2. **Suction off** — `set_digital_out(vacuum_pin, False)`
+3. **Move to safe_high_bin_center_pose** — in case the robot is inside the bin
+4. **Move to home_pose** — final safe position
+5. **Clear RTDE registers** — `robot_moving = 0`, `robot_in_or_over_bin = 0`
+6. **Clear andon** — all lights off, then GREEN
+7. **Reset internal state** — node goes back to IDLE, all counters cleared
+
+### Why Through safe_high_bin_center
+
+The robot could be anywhere inside the bin when reset is called. Moving directly to home could crash into the bin walls. The `safe_high_bin_center_pose` is above the bin — going there first guarantees a safe exit path. This is the same path all normal bin-exit motions use.
+
+### URScript for Reset
+
+The reset runs as a single URScript program sent directly to the robot:
+
+```urscript
+def reset_to_home():
+    # Suction off
+    set_digital_out({vacuum_pin}, False)
+    # Clear registers
+    write_output_integer_register({moving_reg}, 0)
+    write_output_integer_register({in_bin_reg}, 0)
+    # Lift through safe bin center (slow, careful)
+    movel(p[safe_high_bin_center], a=0.3, v=0.2)
+    # Move to home
+    movel(p[home_pose], a=0.5, v=0.3)
+end
+reset_to_home()
+```
+
+Uses slow speeds since the robot may be in an unexpected position.
+
+### How to Trigger Reset
+
+**Operator page button:**
+```
++------------------------------------------+
+|  [ RESET TO HOME ]                        |
+|  Moves robot safely home and clears state |
++------------------------------------------+
+```
+
+The button calls `POST /api/ros/service/trigger` with service `/picker/reset` through the web API.
+
+**Command line:**
+```bash
+ros2 service call /picker/reset std_srvs/srv/Trigger
+```
+
+**Should work even when:**
+- Node state machine is confused
+- A pick is in progress (cancels it)
+- Robot is inside the bin
+- Robot is at the tote
+- Robot is mid-motion (URScript takes over)
+- Suction is on
+
+## States Published
+
+For pick_recorder and dashboard compatibility, the node publishes on the same topics as line_item:
+
+| Topic | Type | Values |
+|-------|------|--------|
+| `/picker/state` | String | IDLE, DETECTING, PICKING, TRANSPORTING, DROPPING, BAGGING, ERROR, RESETTING |
+| `/picker/state_num` | Int32 | Numeric state for pick_recorder |
+
+## Parameters
+
+```yaml
+picker:
+  # Operation
+  require_bin_present: false        # Wait for bin sensor before picking
+  pick_offset_x: -0.025            # Suction cup offset compensation
+  pick_offset_y: -0.005
+  pick_offset_z: 0.0
+
+  # Error reporting
+  events_url: http://localhost:9091  # Upload server for error events
+
+  # Andon
+  andon_green_pin: 5
+  andon_amber_pin: 6
+  andon_red_pin: 7
+  andon_buzzer_pin: 8
+
+  # WMS (only used when called with wms fields)
+  wms_close_bin_url: https://api.cytronic.ai/picker/complete/
+  wms_auth_token: ''
+```
+
+All other parameters (workspace bounds, waypoints, robot motion, io pins) come from the shared `system_config.yaml` that the robot_server already reads.
+
+## Services
+
+| Service | Type | Purpose |
+|---------|------|---------|
+| `/pick` | LineItem | Start a pick order (quantity, sku, dimensions, etc.) |
+| `/picker/reset` | Trigger | Emergency reset — safe home + clear state |
+| `/picker/status` | Trigger | Returns current state, pick count, etc. |
+
+## Differences from line_item v1/v2
+
+| Aspect | line_item v1/v2 | New picker |
+|--------|----------------|------------|
+| State machine | 12-31 states | Linear flow with 7 named states |
+| Error handling | Silent retry, eventually gives up | Pause, alert operator, wait for decision |
+| Recovery | None — restart the node | `/picker/reset` service |
+| Bin dependency | Required — won't start without bin | Configurable via `require_bin_present` |
+| WMS dependency | Required — won't start without `/line_item` call | Optional — works standalone from command line |
+| Operator feedback | Red/green lights only | Andon + operator page with buttons |
+| Temp nodes for service calls | Creates/destroys temp nodes per call | Persistent service clients (no leaks) |
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `src/cypick/cypick/picker.py` | The new node |
+| `src/cypick/cypick/picker_urscript.py` | Reset URScript generator (small, just the reset script) |
+| `src/cypick/setup.py` | Add `picker` entry point |
+| `src/cypick/config/system_config.yaml` | Add `picker` and `andon` config sections |
+| `training-upload-server/server.py` | Add reset button to operator page |
+| `web/auto_pick.py` | Deprecated — replaced by this node |

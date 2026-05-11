@@ -1,0 +1,191 @@
+# CyPick Error Handling Design
+
+## Overview
+
+When the picker encounters an error, three things happen at once:
+1. The robot stops and moves to a safe position
+2. The red light and buzzer turn on
+3. The screen shows the error with two buttons: **Fixed** and **Abort**
+
+The picker stays frozen until the operator presses one of the buttons.
+
+- **Fixed** — the operator has resolved the problem. The picker resumes. No message is sent to the WMS.
+- **Abort** — the order cannot be completed. The picker stops and sends an abort message to the WMS to release the bin.
+
+**Only Abort talks to the WMS. Fixed is entirely local.**
+
+## Error Types
+
+| Error | What Happened | Operator Action |
+|-------|---------------|-----------------|
+| **Dropped Item** | The suction cup failed to hold the item, either during pickup or while moving it to the bag | Check for item on floor or stuck in bin. Clear any debris. |
+| **Empty Bin** | The system looked in the bin but couldn't find anything to pick | Check if bin is actually empty. If items remain, they may be stuck together or in a hard-to-reach position. Rearrange items. |
+| **Bagger Jam** | The automatic bagging machine reported a fault | Clear the bagger jam, ensure bag is loaded and ready. |
+
+## Andon Light System
+
+Three-light stack with buzzer, connected to robot PLC digital outputs.
+
+| Light | Color | Meaning |
+|-------|-------|---------|
+| Top | Red | Error — operator attention needed |
+| Middle | Amber | Paused / waiting |
+| Bottom | Green | Running normally |
+| Buzzer | — | Short pulse when error first occurs |
+
+### Light States
+
+| System State | Green | Amber | Red | Buzzer |
+|-------------|-------|-------|-----|--------|
+| Picking normally | ON | off | off | off |
+| Error — waiting for operator | off | off | ON | 3 short pulses once |
+| Aborted | off | off | ON | off |
+
+## Flow
+
+```
+auto_pick.py                    Upload Server              Stats Page
+     |                               |                         |
+     |  error happens                |                         |
+     |  robot goes to safe position  |                         |
+     |  andon → RED + BUZZER         |                         |
+     |                               |                         |
+     |-- POST /api/events ---------->|                         |
+     |   { error, pick#, context }   |-- stores event -------->|
+     |                               |                         |
+     |   (request BLOCKS here)       |    operator sees alert  |
+     |   (auto_pick is frozen)       |    with two buttons     |
+     |                               |                         |
+     |                               |    operator presses one:|
+     |                               |<-- [Fixed] or [Abort]   |
+     |                               |                         |
+     |<-- response: "fixed"|"abort"  |                         |
+     |                               |                         |
+     |  if "fixed":                  |                         |
+     |    andon → GREEN              |                         |
+     |    resume picking             |                         |
+     |                               |                         |
+     |  if "abort":                  |                         |
+     |    POST wms close_bin --------|---> WMS                 |
+     |    andon → RED                |                         |
+     |    stop                       |                         |
+```
+
+## How It Works
+
+1. **auto_pick.py** sends a single `POST /api/events` to the upload server with the error details
+2. The upload server saves the event and **holds the HTTP connection open** — it does not respond yet
+3. The stats page auto-refreshes and shows the error banner with **Fixed** and **Abort** buttons
+4. When the operator presses a button, the stats page sends a request to the server
+5. The server releases the held connection and responds to auto_pick with `"fixed"` or `"abort"`
+6. auto_pick gets the response and either resumes or stops
+
+**There is no polling.** The single POST blocks until the operator decides.
+
+## API
+
+### POST /api/events (auto_pick → server)
+
+Request:
+```json
+{
+  "error_code": "DROP",
+  "machine_id": "cypickconcord2",
+  "pick_number": 42,
+  "timestamp": "2026-04-13T14:30:00Z",
+  "context": {
+    "grip_quality": 0,
+    "detection": { "base_x": 0.28, "base_y": 0.12, "base_z": 0.04 }
+  }
+}
+```
+
+Response (returned only after operator presses a button):
+```json
+{
+  "action": "fixed"
+}
+```
+or
+```json
+{
+  "action": "abort"
+}
+```
+
+### POST /api/events/{event_id}/resolve (stats page → server)
+
+Operator presses a button on the stats page:
+```json
+{
+  "action": "fixed"
+}
+```
+
+This unblocks the held POST /api/events connection above.
+
+### GET /api/events/recent?date=2026-04-13 (stats page)
+
+Fetches today's error history for the stats page table.
+
+## Stats Page
+
+### Error Banner (appears at top when an error is active)
+
+```
++------------------------------------------------------------------+
+|  DROPPED ITEM — Pick #42 — 14:30:00                              |
+|  Waiting for operator (45s elapsed)                               |
+|                                                                    |
+|  [ Fixed - Resume Picking ]    [ Abort - Stop & Release Bin ]     |
++------------------------------------------------------------------+
+```
+
+- Red background, large text
+- Shows elapsed time since error (ticks up live)
+- Disappears when resolved
+
+### Error History (table below the performance metrics)
+
+| Time | Error | Pick # | Resolution | Response Time |
+|------|-------|--------|------------|---------------|
+| 14:30 | Dropped Item | #42 | Fixed | 75s |
+| 13:15 | Empty Bin | #28 | Fixed | 30s |
+| 11:02 | Dropped Item | #11 | Abort | 120s |
+
+### New Performance Metrics
+
+| Metric | What it measures |
+|--------|-----------------|
+| Intervention rate | How often the operator has to get involved (errors per 100 picks) |
+| Avg resolution time | How long it takes the operator to fix problems |
+| Abort rate | How often errors end the order vs being fixed |
+
+## WMS Communication
+
+| Event | WMS call? | What happens |
+|-------|-----------|-------------|
+| Error occurs | No | Local only — andon + screen |
+| Operator presses **Fixed** | No | Picker resumes, WMS doesn't know |
+| Operator presses **Abort** | **Yes** | `POST wms_close_bin_url` — tells WMS to release the bin |
+| Order completes successfully | **Yes** | `POST wms_close_bin_url` — normal completion (existing behavior) |
+
+## Config (system_config.yaml)
+
+```yaml
+andon:
+  green_output: 5
+  amber_output: 6
+  red_output: 7
+  buzzer_output: 8
+  buzzer_pulse_sec: 0.3
+  buzzer_pulses: 3
+```
+
+## Files to Change
+
+| File | What |
+|------|------|
+| `web/auto_pick.py` | Add `report_error()` (blocking POST), `set_andon()`, replace silent retries with error reporting |
+| `training-upload-server/server.py` | Add `/api/events` endpoint with held connection, `/api/events/resolve`, stats page error banner |
+| `src/cypick/config/system_config.yaml` | Add andon pin numbers |

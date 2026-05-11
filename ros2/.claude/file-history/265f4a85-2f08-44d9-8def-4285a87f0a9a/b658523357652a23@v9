@@ -1,0 +1,1777 @@
+#!/usr/bin/env python3
+"""
+Training Image Upload Server
+
+Receives color + depth image pairs with metadata from CyPick image_capture_node.
+Saves to disk organized by date and machine ID.
+
+Usage:
+    python3 server.py                        # defaults: port 9090, saves to ./data
+    python3 server.py --port 9090 --data-dir /mnt/training-data
+
+API:
+    POST /api/upload
+        multipart/form-data with:
+          - color: PNG file
+          - depth: PNG file
+          - metadata: JSON string with timestamp, machine_id, machine_ip, intrinsics
+
+    GET /api/stats
+        Returns upload counts and disk usage.
+
+    GET /api/browse?date=2026-03-28&machine=hostname
+        Returns list of capture entries for a given date/machine.
+
+Storage layout:
+    data/
+      2026-03-28/
+        hostname/
+          001_color.png
+          001_depth.png
+          001_meta.json
+          002_color.png
+          ...
+"""
+
+import argparse
+import io
+import json
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+
+from collections import deque
+from threading import Lock, Event
+
+import cv2
+import numpy as np
+from flask import Flask, request, jsonify, send_from_directory, Response
+
+app = Flask(__name__)
+
+DATA_DIR = Path('./data')
+PICKS_DIR = Path('./data/picks')
+EVENTS_DIR = Path('./data/events')
+
+# In-memory ring buffer of recent uploads (shared across requests)
+_recent_lock = Lock()
+_recent_uploads = deque(maxlen=500)
+_recent_picks = deque(maxlen=500)
+
+# Pending error events: event_id -> {data, threading.Event, action}
+_events_lock = Lock()
+_pending_events = {}  # event_id -> {'data': dict, 'gate': Event, 'action': None|str}
+
+
+def _today():
+    return datetime.utcnow().strftime('%Y-%m-%d')
+
+
+def _next_index(capture_dir):
+    """Find the next sequential index in the capture directory."""
+    existing = [f.stem.split('_')[0] for f in capture_dir.glob('*_color.png')]
+    indices = []
+    for name in existing:
+        try:
+            indices.append(int(name))
+        except ValueError:
+            pass
+    return max(indices, default=0) + 1
+
+
+@app.after_request
+def add_cors(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+    return response
+
+
+@app.route('/api/upload', methods=['POST', 'OPTIONS'])
+def upload():
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    # Validate files
+    if 'color' not in request.files or 'depth' not in request.files:
+        return jsonify(success=False, error='Missing color or depth file'), 400
+
+    color_file = request.files['color']
+    depth_file = request.files['depth']
+
+    # Parse metadata
+    meta_raw = request.form.get('metadata', '{}')
+    try:
+        metadata = json.loads(meta_raw)
+    except json.JSONDecodeError:
+        return jsonify(success=False, error='Invalid metadata JSON'), 400
+
+    # Determine storage path
+    machine_id = metadata.get('machine_id', 'unknown')
+    date_str = metadata.get('timestamp_iso', '').split('T')[0] or _today()
+
+    capture_dir = DATA_DIR / date_str / machine_id
+    capture_dir.mkdir(parents=True, exist_ok=True)
+
+    idx = _next_index(capture_dir)
+    prefix = f'{idx:04d}'
+
+    # Save files
+    color_path = capture_dir / f'{prefix}_color.png'
+    depth_path = capture_dir / f'{prefix}_depth.png'
+    meta_path = capture_dir / f'{prefix}_meta.json'
+
+    color_file.save(str(color_path))
+    depth_file.save(str(depth_path))
+
+    # Enrich metadata and save
+    metadata['index'] = idx
+    metadata['saved_at'] = time.time()
+    metadata['color_file'] = str(color_path.relative_to(DATA_DIR))
+    metadata['depth_file'] = str(depth_path.relative_to(DATA_DIR))
+    meta_path.write_text(json.dumps(metadata, indent=2))
+
+    print(f'[UPLOAD] #{idx} from {machine_id} — {color_path}')
+
+    # Push to live feed ring buffer
+    entry = {
+        'index': idx,
+        'date': date_str,
+        'machine_id': machine_id,
+        'machine_ip': metadata.get('machine_ip', ''),
+        'timestamp_iso': metadata.get('timestamp_iso', ''),
+        'received_at': time.time(),
+        'color_file': str(color_path.relative_to(DATA_DIR)),
+        'depth_file': str(depth_path.relative_to(DATA_DIR)),
+    }
+    with _recent_lock:
+        _recent_uploads.appendleft(entry)
+
+    return jsonify(
+        success=True,
+        index=idx,
+        date=date_str,
+        machine_id=machine_id,
+        color_file=str(color_path.relative_to(DATA_DIR)),
+        depth_file=str(depth_path.relative_to(DATA_DIR)),
+    )
+
+
+# ============================================================
+# PICK RECORDING ENDPOINT
+# ============================================================
+def _next_pick_index(pick_dir):
+    existing = [f.stem.split('_')[0] for f in pick_dir.glob('*_pick.json')]
+    indices = []
+    for name in existing:
+        try:
+            indices.append(int(name))
+        except ValueError:
+            pass
+    return max(indices, default=0) + 1
+
+
+@app.route('/api/pick', methods=['POST', 'OPTIONS'])
+def upload_pick():
+    """Receive a pick recording bundle from pick_recorder node."""
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    meta_raw = request.form.get('metadata', '{}')
+    try:
+        metadata = json.loads(meta_raw)
+    except json.JSONDecodeError:
+        return jsonify(success=False, error='Invalid metadata JSON'), 400
+
+    machine_id = metadata.get('machine_id', 'unknown')
+    date_str = metadata.get('start_iso', '').split('T')[0] or _today()
+
+    pick_dir = PICKS_DIR / date_str / machine_id
+    pick_dir.mkdir(parents=True, exist_ok=True)
+
+    idx = _next_pick_index(pick_dir)
+    prefix = f'{idx:04d}'
+
+    # Save images if present
+    color_rel = ''
+    depth_rel = ''
+    if 'color' in request.files:
+        color_path = pick_dir / f'{prefix}_color.png'
+        request.files['color'].save(str(color_path))
+        color_rel = str(color_path.relative_to(DATA_DIR))
+
+    if 'depth' in request.files:
+        depth_path = pick_dir / f'{prefix}_depth.png'
+        request.files['depth'].save(str(depth_path))
+        depth_rel = str(depth_path.relative_to(DATA_DIR))
+
+    # Enrich and save metadata
+    metadata['pick_index'] = idx
+    metadata['saved_at'] = time.time()
+    metadata['color_file'] = color_rel
+    metadata['depth_file'] = depth_rel
+
+    pick_path = pick_dir / f'{prefix}_pick.json'
+    pick_path.write_text(json.dumps(metadata, indent=2))
+
+    outcome = metadata.get('outcome', '?')
+    duration = metadata.get('duration_sec', 0)
+    n_dets = len(metadata.get('detections', []))
+    print(f'[PICK] #{idx} from {machine_id} — {outcome} ({duration}s, {n_dets} dets)')
+
+    # Push to live feed
+    entry = {
+        'pick_index': idx,
+        'date': date_str,
+        'machine_id': machine_id,
+        'machine_ip': metadata.get('machine_ip', ''),
+        'outcome': outcome,
+        'duration_sec': duration,
+        'num_detections': n_dets,
+        'start_iso': metadata.get('start_iso', ''),
+        'received_at': time.time(),
+        'color_file': color_rel,
+        'depth_file': depth_rel,
+        'grip_events': metadata.get('grip_events', []),
+        'detections': metadata.get('detections', []),
+        'ros_logs': metadata.get('ros_logs', []),
+    }
+    with _recent_lock:
+        _recent_picks.appendleft(entry)
+
+    return jsonify(success=True, pick_index=idx, outcome=outcome)
+
+
+@app.route('/api/picks/recent', methods=['GET'])
+def recent_picks():
+    """Return recent pick recordings."""
+    limit = min(int(request.args.get('limit', 100)), 500)
+    since = float(request.args.get('since', 0))
+    with _recent_lock:
+        if since > 0:
+            items = [e for e in _recent_picks if e['received_at'] > since]
+        else:
+            items = list(_recent_picks)[:limit]
+    return jsonify(success=True, picks=items)
+
+
+@app.route('/api/picks/browse', methods=['GET'])
+def browse_picks():
+    """List picks for a date/machine. Returns metadata for each."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+    date_dir = PICKS_DIR / date
+    if not date_dir.exists():
+        return jsonify(success=True, picks=[], machines=[])
+
+    machines = [d.name for d in sorted(date_dir.iterdir()) if d.is_dir()]
+    picks_out = []
+    target_dirs = [date_dir / machine] if machine else [date_dir / m for m in machines]
+
+    for mdir in target_dirs:
+        if not mdir.is_dir():
+            continue
+        for pf in sorted(mdir.glob('*_pick.json')):
+            try:
+                p = json.loads(pf.read_text())
+                p['_machine'] = mdir.name
+                picks_out.append(p)
+            except Exception:
+                pass
+
+    return jsonify(success=True, machines=machines, picks=picks_out)
+
+
+@app.route('/api/picks/download/<date>/<machine>/<int:index>')
+def download_pick(date, machine, index):
+    """Download a pick bundle as a zip file."""
+    import zipfile
+    pick_dir = PICKS_DIR / date / machine
+    prefix = f'{index:04d}'
+
+    pick_json = pick_dir / f'{prefix}_pick.json'
+    if not pick_json.exists():
+        return jsonify(success=False, error='Pick not found'), 404
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for f in pick_dir.glob(f'{prefix}_*'):
+            zf.write(f, f.name)
+    buf.seek(0)
+
+    filename = f'pick_{date}_{machine}_{prefix}.zip'
+    return Response(
+        buf.getvalue(),
+        mimetype='application/zip',
+        headers={'Content-Disposition': f'attachment; filename={filename}'},
+    )
+
+
+@app.route('/api/stats', methods=['GET'])
+def stats():
+    """Return upload stats: total count, per-date counts, disk usage."""
+    total = 0
+    dates = {}
+    total_bytes = 0
+
+    if DATA_DIR.exists():
+        for date_dir in sorted(DATA_DIR.iterdir()):
+            if not date_dir.is_dir():
+                continue
+            date_count = 0
+            for machine_dir in date_dir.iterdir():
+                if not machine_dir.is_dir():
+                    continue
+                count = len(list(machine_dir.glob('*_color.png')))
+                date_count += count
+                for f in machine_dir.iterdir():
+                    total_bytes += f.stat().st_size
+            dates[date_dir.name] = date_count
+            total += date_count
+
+    return jsonify(
+        success=True,
+        total_captures=total,
+        dates=dates,
+        disk_usage_mb=round(total_bytes / (1024 * 1024), 1),
+    )
+
+
+@app.route('/api/browse', methods=['GET'])
+def browse():
+    """List captures for a given date and optionally machine."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+
+    date_dir = DATA_DIR / date
+    if not date_dir.exists():
+        return jsonify(success=True, captures=[], machines=[])
+
+    machines = [d.name for d in sorted(date_dir.iterdir()) if d.is_dir()]
+
+    captures = []
+    target_dirs = [date_dir / machine] if machine else [date_dir / m for m in machines]
+
+    for mdir in target_dirs:
+        if not mdir.is_dir():
+            continue
+        for meta_file in sorted(mdir.glob('*_meta.json')):
+            try:
+                meta = json.loads(meta_file.read_text())
+                meta['_machine'] = mdir.name
+                captures.append(meta)
+            except Exception:
+                pass
+
+    return jsonify(success=True, machines=machines, captures=captures)
+
+
+@app.route('/api/recent', methods=['GET'])
+def recent():
+    """Return the N most recent uploads (default 100). Used by live dashboard."""
+    limit = min(int(request.args.get('limit', 100)), 500)
+    since = float(request.args.get('since', 0))  # unix timestamp — only return newer
+    with _recent_lock:
+        if since > 0:
+            items = [e for e in _recent_uploads if e['received_at'] > since]
+        else:
+            items = list(_recent_uploads)[:limit]
+    return jsonify(success=True, uploads=items)
+
+
+@app.route('/api/machines', methods=['GET'])
+def machines():
+    """Return per-machine summary: latest capture, total count, IP."""
+    date = request.args.get('date', _today())
+    date_dir = DATA_DIR / date
+    result = {}
+    if date_dir.exists():
+        for mdir in sorted(date_dir.iterdir()):
+            if not mdir.is_dir():
+                continue
+            metas = sorted(mdir.glob('*_meta.json'))
+            count = len(metas)
+            latest = {}
+            if metas:
+                try:
+                    latest = json.loads(metas[-1].read_text())
+                except Exception:
+                    pass
+            result[mdir.name] = {
+                'count': count,
+                'latest_color': latest.get('color_file', ''),
+                'latest_depth': latest.get('depth_file', ''),
+                'latest_time': latest.get('timestamp_iso', ''),
+                'machine_ip': latest.get('machine_ip', ''),
+            }
+    return jsonify(success=True, date=date, machines=result)
+
+
+@app.route('/data/<path:filepath>')
+def serve_image(filepath):
+    """Serve saved images directly."""
+    return send_from_directory(str(DATA_DIR), filepath)
+
+
+@app.route('/thumb/<path:filepath>')
+def serve_thumb(filepath):
+    """Serve a resized thumbnail (default 320px wide). Much faster for grids."""
+    width = int(request.args.get('w', 320))
+    full_path = DATA_DIR / filepath
+    if not full_path.exists():
+        return 'Not found', 404
+    img = cv2.imread(str(full_path), cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return 'Unreadable image', 500
+    h, w_orig = img.shape[:2]
+    scale = width / w_orig
+    thumb = cv2.resize(img, (width, int(h * scale)), interpolation=cv2.INTER_AREA)
+    _, buf = cv2.imencode('.jpg', thumb, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    return Response(buf.tobytes(), mimetype='image/jpeg')
+
+
+@app.route('/')
+def dashboard():
+    """Live upload dashboard."""
+    return Response(DASHBOARD_HTML, mimetype='text/html')
+
+
+@app.route('/picks')
+def picks_page():
+    """Pick recordings browser/viewer."""
+    return Response(PICKS_HTML, mimetype='text/html')
+
+
+@app.route('/stats')
+def stats_page():
+    """Performance dashboard."""
+    return Response(STATS_HTML, mimetype='text/html')
+
+
+@app.route('/operator')
+def operator_page():
+    """Mobile-friendly operator error response page."""
+    return Response(OPERATOR_HTML, mimetype='text/html')
+
+
+# ============================================================
+# ERROR EVENTS
+# ============================================================
+
+def _next_event_id(event_dir):
+    existing = [f.stem.split('_')[0] for f in event_dir.glob('evt_*.json')]
+    indices = []
+    for name in existing:
+        try:
+            indices.append(int(name))
+        except ValueError:
+            pass
+    return max(indices, default=0) + 1
+
+
+@app.route('/api/events', methods=['POST', 'OPTIONS'])
+def create_event():
+    """Receive an error event from auto_pick. BLOCKS until operator resolves."""
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    data = request.get_json() or {}
+    error_code = data.get('error_code', 'UNKNOWN')
+    machine_id = data.get('machine_id', 'unknown')
+    pick_number = data.get('pick_number', 0)
+    timestamp = data.get('timestamp', datetime.utcnow().isoformat() + 'Z')
+    context = data.get('context', {})
+    date_str = timestamp.split('T')[0] if 'T' in timestamp else _today()
+
+    # Save to disk
+    event_dir = EVENTS_DIR / date_str / machine_id
+    event_dir.mkdir(parents=True, exist_ok=True)
+    idx = _next_event_id(event_dir)
+    event_id = f'{idx:04d}'
+
+    event = {
+        'event_id': event_id,
+        'error_code': error_code,
+        'status': 'pending',
+        'action': None,
+        'machine_id': machine_id,
+        'pick_number': pick_number,
+        'timestamp': timestamp,
+        'resolved_at': None,
+        'resolution_sec': None,
+        'context': context,
+    }
+
+    event_path = event_dir / f'evt_{event_id}.json'
+    event_path.write_text(json.dumps(event, indent=2))
+    print(f'[EVENT] {error_code} from {machine_id} pick #{pick_number}')
+
+    # Create gate and register as pending
+    gate = Event()
+    with _events_lock:
+        _pending_events[event_id] = {
+            'data': event,
+            'gate': gate,
+            'action': None,
+            'path': str(event_path),
+        }
+
+    # BLOCK until operator resolves (or timeout after 10 min)
+    gate.wait(timeout=600)
+
+    with _events_lock:
+        entry = _pending_events.pop(event_id, None)
+
+    action = entry['action'] if entry and entry['action'] else 'abort'
+
+    # Update file on disk
+    event['status'] = 'resolved'
+    event['action'] = action
+    event['resolved_at'] = datetime.utcnow().isoformat() + 'Z'
+    start = datetime.fromisoformat(timestamp.replace('Z', '+00:00')) if timestamp.endswith('Z') else datetime.fromisoformat(timestamp)
+    try:
+        event['resolution_sec'] = round(time.time() - start.timestamp())
+    except Exception:
+        event['resolution_sec'] = 0
+    event_path.write_text(json.dumps(event, indent=2))
+
+    return jsonify(action=action)
+
+
+@app.route('/api/events/<event_id>/resolve', methods=['POST', 'OPTIONS'])
+def resolve_event(event_id):
+    """Operator presses Fixed or Abort on the stats page."""
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    data = request.get_json() or {}
+    action = data.get('action', 'abort')
+    if action not in ('fixed', 'abort'):
+        return jsonify(success=False, error='action must be fixed or abort'), 400
+
+    with _events_lock:
+        entry = _pending_events.get(event_id)
+        if not entry:
+            return jsonify(success=False, error='No pending event with that ID'), 404
+        entry['action'] = action
+        entry['gate'].set()  # unblocks the waiting POST /api/events
+
+    print(f'[EVENT] {event_id} resolved: {action}')
+    return jsonify(success=True, event_id=event_id, action=action)
+
+
+@app.route('/api/events/pending', methods=['GET'])
+def pending_events():
+    """Return any pending (unresolved) events. Used by stats page to show banner."""
+    machine = request.args.get('machine', '')
+    with _events_lock:
+        pending = []
+        for eid, entry in _pending_events.items():
+            d = entry['data']
+            if machine and d.get('machine_id') != machine:
+                continue
+            pending.append(d)
+    return jsonify(success=True, events=pending)
+
+
+@app.route('/api/events/recent', methods=['GET'])
+def recent_events():
+    """Return today's resolved + pending events for the history table."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+    date_dir = EVENTS_DIR / date
+    events = []
+    if date_dir.exists():
+        target_dirs = [date_dir / machine] if machine else [
+            d for d in sorted(date_dir.iterdir()) if d.is_dir()]
+        for mdir in target_dirs:
+            if not mdir.is_dir():
+                continue
+            for ef in sorted(mdir.glob('evt_*.json')):
+                try:
+                    events.append(json.loads(ef.read_text()))
+                except Exception:
+                    pass
+    return jsonify(success=True, events=events)
+
+
+@app.route('/api/picks/metrics', methods=['GET'])
+def pick_metrics():
+    """Compute performance metrics from pick data for a date range."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+
+    # Gather all picks for the date
+    date_dir = PICKS_DIR / date
+    picks = []
+    if date_dir.exists():
+        target_dirs = [date_dir / machine] if machine else [
+            d for d in sorted(date_dir.iterdir()) if d.is_dir()]
+        for mdir in target_dirs:
+            if not mdir.is_dir():
+                continue
+            for pf in sorted(mdir.glob('*_pick.json')):
+                try:
+                    picks.append(json.loads(pf.read_text()))
+                except Exception:
+                    pass
+
+    total = len(picks)
+    successes = sum(1 for p in picks if p.get('outcome') == 'success')
+    failures = total - successes
+
+    # Pick rate / cycle time
+    durations = [p.get('duration_sec', 0) for p in picks if p.get('duration_sec')]
+    avg_cycle = round(sum(durations) / len(durations), 1) if durations else 0
+    picks_per_hour = round(3600 / avg_cycle) if avg_cycle > 0 else 0
+
+    # Drop rate (failed grip = grip_events with quality 0 or empty)
+    grip_failures = 0
+    grip_lost_transit = 0
+    for p in picks:
+        grips = p.get('grip_events', [])
+        if p.get('outcome') == 'fail':
+            state_log = p.get('state_log', [])
+            last_to = state_log[-1].get('to', 0) if state_log else 0
+            if last_to == 15:  # bad grip at bin
+                grip_failures += 1
+            elif last_to == 21:  # lost in transit
+                grip_lost_transit += 1
+
+    # Vision stats — picks with 0 detections
+    vision_failures = 0
+    total_detections = 0
+    for p in picks:
+        dets = p.get('detections', [])
+        total_detections += len(dets)
+        if len(dets) == 0 and p.get('outcome') == 'fail':
+            vision_failures += 1
+
+    # Uptime — first to last pick time span
+    start_times = [p.get('start_time', 0) for p in picks if p.get('start_time')]
+    uptime_sec = (max(start_times) - min(start_times)) if len(start_times) >= 2 else 0
+
+    # Per-hour breakdown
+    hourly = {}
+    for p in picks:
+        iso = p.get('start_iso', '')
+        if 'T' in iso:
+            hour = iso.split('T')[1][:2]
+            h = hourly.setdefault(hour, {'success': 0, 'fail': 0})
+            if p.get('outcome') == 'success':
+                h['success'] += 1
+            else:
+                h['fail'] += 1
+
+    # Success streak
+    streak = 0
+    max_streak = 0
+    for p in picks:
+        if p.get('outcome') == 'success':
+            streak += 1
+            max_streak = max(max_streak, streak)
+        else:
+            streak = 0
+
+    # Event-based error counts (from /data/events/)
+    event_dir = EVENTS_DIR / date
+    drop_events = 0
+    vision_events = 0
+    autobagger_events = 0
+    if event_dir.exists():
+        target_dirs = [event_dir / machine] if machine else [
+            d for d in sorted(event_dir.iterdir()) if d.is_dir()]
+        for mdir in target_dirs:
+            if not mdir.is_dir():
+                continue
+            for ef in sorted(mdir.glob('evt_*.json')):
+                try:
+                    ev = json.loads(ef.read_text())
+                    code = ev.get('error_code', '')
+                    if code == 'DROP':
+                        drop_events += 1
+                    elif code == 'BIN_EMPTY':
+                        vision_events += 1
+                    elif code == 'AUTOBAGGER':
+                        autobagger_events += 1
+                except Exception:
+                    pass
+
+    metrics = {
+        'date': date,
+        'total_picks': total,
+        'successes': successes,
+        'failures': failures,
+        'success_rate': round(successes / total * 100, 1) if total > 0 else 0,
+        'avg_cycle_sec': avg_cycle,
+        'picks_per_hour': picks_per_hour,
+        'grip_failures': grip_failures,
+        'grip_failures_per_100': round(grip_failures / total * 100, 1) if total > 0 else 0,
+        'grip_lost_transit': grip_lost_transit,
+        'grip_lost_transit_per_100': round(grip_lost_transit / total * 100, 1) if total > 0 else 0,
+        'vision_failures': vision_failures,
+        'vision_failure_per_100': round(vision_failures / total * 100, 1) if total > 0 else 0,
+        'total_detections': total_detections,
+        'uptime_sec': round(uptime_sec),
+        'uptime_hours': round(uptime_sec / 3600, 1),
+        'hourly': hourly,
+        'max_success_streak': max_streak,
+        'current_streak': streak,
+        'drop_events': drop_events,
+        'drop_events_pct': round(drop_events / total * 100, 1) if total > 0 else 0,
+        'vision_events': vision_events,
+        'vision_events_pct': round(vision_events / total * 100, 1) if total > 0 else 0,
+        'autobagger_events': autobagger_events,
+        'autobagger_events_pct': round(autobagger_events / total * 100, 1) if total > 0 else 0,
+    }
+    return jsonify(success=True, metrics=metrics)
+
+
+@app.route('/api/picker/reset', methods=['POST'])
+def proxy_picker_reset():
+    """Proxy reset request to the pick machine's web API (api_node)."""
+    # The pick machine runs api_node on port 5000 — we need to forward there.
+    # For now, call the ROS2 service directly via the pick machine's rosbridge or API.
+    import requests as req
+    try:
+        # Try the pick machine's api_node
+        r = req.post('http://localhost:8080/api/ros/service/trigger',
+                     json={'service': '/picker/reset'},
+                     timeout=30)
+        return jsonify(r.json())
+    except Exception as e:
+        return jsonify(success=False, message=str(e)), 500
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify(status='ok', data_dir=str(DATA_DIR.resolve()))
+
+
+# ============================================================
+# INLINE DASHBOARD HTML
+# ============================================================
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Training Capture - Live</title>
+<style>
+:root{--bg:#0f1117;--card:#1a1d27;--border:#2a2d3a;--text:#e0e0e0;--muted:#888;--green:#4ade80;--blue:#60a5fa;--red:#f87171;--orange:#fb923c;}
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);overflow-x:hidden;}
+.header{background:var(--card);border-bottom:1px solid var(--border);padding:12px 24px;display:flex;justify-content:space-between;align-items:center;}
+.header h1{font-size:18px;font-weight:600;}
+.header .stats{font-size:13px;color:var(--muted);}
+.header .stats span{color:var(--green);font-weight:600;}
+.content{display:flex;height:calc(100vh - 52px);}
+.machines-panel{width:320px;min-width:320px;border-right:1px solid var(--border);overflow-y:auto;padding:12px;}
+.machines-panel h2{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:10px;}
+.machine-card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:8px;cursor:pointer;transition:border-color 0.2s;}
+.machine-card:hover,.machine-card.active{border-color:var(--blue);}
+.machine-card .name{font-weight:600;font-size:14px;}
+.machine-card .info{font-size:11px;color:var(--muted);margin-top:2px;}
+.machine-card .count{float:right;background:var(--border);border-radius:12px;padding:2px 8px;font-size:12px;font-weight:600;}
+.machine-card .count.new{background:var(--green);color:#000;}
+.machine-card .thumb{width:100%;height:80px;object-fit:cover;border-radius:4px;margin-top:6px;background:var(--bg);}
+.feed-panel{flex:1;overflow-y:auto;padding:16px;}
+.feed-panel h2{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;}
+.feed-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;}
+.capture-card{background:var(--card);border:1px solid var(--border);border-radius:8px;overflow:hidden;transition:border-color 0.3s;}
+.capture-card.fresh{border-color:var(--green);animation:pulse 1s ease-out;}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(74,222,128,0.4);}100%{box-shadow:0 0 0 12px rgba(74,222,128,0);}}
+.capture-card .images{display:flex;gap:2px;background:var(--bg);}
+.capture-card .images img{width:50%;height:140px;object-fit:cover;}
+.capture-card .meta{padding:8px 10px;font-size:11px;}
+.capture-card .meta .machine{font-weight:600;font-size:13px;color:var(--blue);}
+.capture-card .meta .time{color:var(--muted);}
+.capture-card .meta .ip{color:var(--muted);font-size:10px;}
+.filter-bar{display:flex;gap:8px;align-items:center;margin-bottom:12px;}
+.filter-bar select,.filter-bar input{background:var(--card);border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius:4px;font-size:12px;}
+.badge{display:inline-block;background:var(--green);color:#000;font-size:11px;font-weight:700;padding:1px 6px;border-radius:8px;margin-left:6px;}
+.empty{color:var(--muted);text-align:center;padding:60px 20px;font-size:14px;}
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>Training Capture - Live Feed</h1>
+  <a href="/picks" style="color:#60a5fa;font-size:13px;">Pick Browser &rarr;</a>
+  <div class="stats">
+    Today: <span id="statToday">0</span> captures from <span id="statMachines">0</span> machines
+    &nbsp;|&nbsp; Total disk: <span id="statDisk">--</span> MB
+    &nbsp;|&nbsp; <span id="statLive" style="color:var(--green);">polling...</span>
+  </div>
+</div>
+<div class="content">
+  <div class="machines-panel">
+    <h2>Machines</h2>
+    <div id="machineList"><div class="empty">Waiting for uploads...</div></div>
+  </div>
+  <div class="feed-panel">
+    <div class="filter-bar">
+      <h2 style="margin:0;">Live Feed</h2>
+      <select id="filterMachine" onchange="applyFilter()">
+        <option value="">All machines</option>
+      </select>
+      <span id="feedCount" style="font-size:11px;color:var(--muted);"></span>
+    </div>
+    <div id="feedGrid" class="feed-grid">
+      <div class="empty" id="feedEmpty">No captures yet. Enable capture mode on your machines.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const POLL_MS = 2000;
+let lastTimestamp = 0;
+let allUploads = [];
+let filterMachine = '';
+let knownMachines = new Set();
+
+function fmt(ts) {
+  if (!ts) return '';
+  const d = new Date(ts.includes('T') ? ts : ts * 1000);
+  return d.toLocaleTimeString();
+}
+
+function imgUrl(path, w) {
+  return '/thumb/' + path + '?w=' + (w || 320);
+}
+function fullUrl(path) {
+  return '/data/' + path;
+}
+
+function renderMachines(machines) {
+  const el = document.getElementById('machineList');
+  const names = Object.keys(machines).sort();
+  if (!names.length) { el.innerHTML = '<div class="empty">Waiting for uploads...</div>'; return; }
+
+  // Update filter dropdown
+  const sel = document.getElementById('filterMachine');
+  names.forEach(n => {
+    if (!knownMachines.has(n)) {
+      knownMachines.add(n);
+      const opt = document.createElement('option');
+      opt.value = n; opt.textContent = n;
+      sel.appendChild(opt);
+    }
+  });
+
+  el.innerHTML = names.map(name => {
+    const m = machines[name];
+    const thumb = m.latest_color ? `<img class="thumb" src="${imgUrl(m.latest_color, 200)}" loading="lazy">` : '';
+    return `<div class="machine-card ${filterMachine===name?'active':''}" onclick="setFilter('${name}')">
+      <span class="count">${m.count}</span>
+      <div class="name">${name}</div>
+      <div class="info">${m.machine_ip || 'no IP'} &mdash; last: ${fmt(m.latest_time)}</div>
+      ${thumb}
+    </div>`;
+  }).join('');
+
+  document.getElementById('statMachines').textContent = names.length;
+  const total = names.reduce((s,n) => s + machines[n].count, 0);
+  document.getElementById('statToday').textContent = total;
+}
+
+function renderFeed() {
+  const grid = document.getElementById('feedGrid');
+  const empty = document.getElementById('feedEmpty');
+  const filtered = filterMachine ? allUploads.filter(u => u.machine_id === filterMachine) : allUploads;
+  document.getElementById('feedCount').textContent = filtered.length + ' shown';
+
+  if (!filtered.length) {
+    grid.innerHTML = '';
+    empty.style.display = 'block';
+    return;
+  }
+  empty.style.display = 'none';
+
+  // Only render top 200
+  const show = filtered.slice(0, 200);
+  grid.innerHTML = show.map((u, i) => {
+    const fresh = (Date.now()/1000 - u.received_at) < 5 ? 'fresh' : '';
+    return `<div class="capture-card ${fresh}">
+      <div class="images">
+        <a href="${fullUrl(u.color_file)}" target="_blank"><img src="${imgUrl(u.color_file, 320)}" loading="lazy" title="color (click for full)"></a>
+        <a href="${fullUrl(u.depth_file)}" target="_blank"><img src="${imgUrl(u.depth_file, 320)}" loading="lazy" title="depth (click for full)"></a>
+      </div>
+      <div class="meta">
+        <span class="machine">${u.machine_id}</span>
+        <span class="badge">#${u.index}</span>
+        <br><span class="time">${fmt(u.timestamp_iso)}</span>
+        <span class="ip">&nbsp;${u.machine_ip}</span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function setFilter(name) {
+  filterMachine = (filterMachine === name) ? '' : name;
+  document.getElementById('filterMachine').value = filterMachine;
+  renderFeed();
+  // highlight
+  document.querySelectorAll('.machine-card').forEach(c => c.classList.remove('active'));
+  if (filterMachine) {
+    document.querySelectorAll('.machine-card').forEach(c => {
+      if (c.querySelector('.name').textContent === filterMachine) c.classList.add('active');
+    });
+  }
+}
+
+function applyFilter() {
+  filterMachine = document.getElementById('filterMachine').value;
+  renderFeed();
+}
+
+async function poll() {
+  try {
+    // Fetch new uploads since last timestamp
+    const r = await fetch(`/api/recent?since=${lastTimestamp}`);
+    const d = await r.json();
+    if (d.success && d.uploads.length > 0) {
+      // Prepend new uploads
+      allUploads = d.uploads.concat(allUploads);
+      // Trim to 500
+      if (allUploads.length > 500) allUploads.length = 500;
+      lastTimestamp = d.uploads[0].received_at;
+      renderFeed();
+    }
+
+    // Fetch machine summary
+    const r2 = await fetch('/api/machines');
+    const d2 = await r2.json();
+    if (d2.success) renderMachines(d2.machines);
+
+    // Disk stats (less frequent, piggyback)
+    const r3 = await fetch('/api/stats');
+    const d3 = await r3.json();
+    if (d3.success) document.getElementById('statDisk').textContent = d3.disk_usage_mb;
+
+    document.getElementById('statLive').textContent = 'live';
+    document.getElementById('statLive').style.color = 'var(--green)';
+  } catch(e) {
+    document.getElementById('statLive').textContent = 'disconnected';
+    document.getElementById('statLive').style.color = 'var(--red)';
+  }
+}
+
+// Initial load: get everything from today
+async function init() {
+  const r = await fetch('/api/recent?limit=200');
+  const d = await r.json();
+  if (d.success) {
+    allUploads = d.uploads;
+    if (allUploads.length > 0) lastTimestamp = allUploads[0].received_at;
+    renderFeed();
+  }
+  poll();
+  setInterval(poll, POLL_MS);
+}
+
+init();
+</script>
+</body>
+</html>"""
+
+
+PICKS_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pick Recordings</title>
+<style>
+:root{--bg:#f5f5f5;--card:#ffffff;--border:#ddd;--text:#222;--muted:#666;--green:#16a34a;--red:#dc2626;--blue:#2563eb;--orange:#ea580c;}
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);}
+a{color:var(--blue);text-decoration:none;}
+a:hover{text-decoration:underline;}
+.header{background:var(--card);border-bottom:1px solid var(--border);padding:12px 24px;display:flex;justify-content:space-between;align-items:center;}
+.header h1{font-size:18px;font-weight:600;}
+.header .nav{display:flex;gap:16px;font-size:13px;align-items:center;}
+.content{display:flex;height:calc(100vh - 52px);}
+.sidebar{width:260px;min-width:260px;border-right:1px solid var(--border);overflow-y:auto;padding:12px;background:var(--card);}
+.sidebar h3{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin:12px 0 6px;}
+.machine-item{padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px;display:flex;justify-content:space-between;margin-bottom:2px;}
+.machine-item:hover,.machine-item.active{background:#e8e8e8;}
+.machine-item .cnt{color:var(--muted);font-size:11px;}
+.main{flex:1;overflow-y:auto;padding:16px;}
+.controls{display:flex;gap:8px;align-items:center;margin-bottom:16px;flex-wrap:wrap;}
+.controls input,.controls select{border:1px solid var(--border);padding:5px 10px;border-radius:4px;font-size:12px;}
+.controls button{background:#e8e8e8;border:1px solid var(--border);padding:5px 12px;border-radius:4px;cursor:pointer;font-size:12px;}
+.controls button:hover{background:var(--blue);color:#fff;}
+table{width:100%;border-collapse:collapse;font-size:13px;}
+th{text-align:left;padding:8px 10px;border-bottom:2px solid var(--border);color:var(--muted);font-size:11px;text-transform:uppercase;position:sticky;top:0;background:var(--bg);}
+td{padding:6px 10px;border-bottom:1px solid var(--border);}
+tr:hover{background:#eef2ff;}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;}
+.badge.success{background:#dcfce7;color:var(--green);}
+.badge.fail{background:#fee2e2;color:var(--red);}
+.thumb{width:80px;height:50px;object-fit:cover;border-radius:4px;}
+.empty{color:var(--muted);text-align:center;padding:60px;font-size:14px;}
+
+/* Detail view replaces table */
+#detailView{display:none;}
+#detailView.open{display:block;}
+.back-btn{background:none;border:1px solid var(--border);padding:6px 14px;border-radius:4px;cursor:pointer;font-size:13px;margin-bottom:16px;}
+.back-btn:hover{background:#e8e8e8;}
+.detail-header{display:flex;align-items:center;gap:12px;margin-bottom:20px;}
+.detail-header h2{font-size:20px;}
+.detail-images{display:flex;gap:16px;margin-bottom:20px;flex-wrap:wrap;}
+.detail-images .img-box{flex:1;min-width:300px;}
+.detail-images .img-box h4{font-size:12px;color:var(--muted);text-transform:uppercase;margin-bottom:6px;}
+.detail-images img{width:100%;border-radius:6px;border:1px solid var(--border);}
+.detail-images .no-img{width:100%;height:200px;border-radius:6px;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;color:var(--muted);background:#fafafa;}
+.info-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px;}
+.info-card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:16px;}
+.info-card h3{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;margin-bottom:10px;border-bottom:1px solid var(--border);padding-bottom:6px;}
+.info-card dl{display:grid;grid-template-columns:120px 1fr;gap:4px 8px;font-size:13px;}
+.info-card dt{color:var(--muted);font-weight:500;}
+.info-card dd{font-weight:400;}
+.info-card table{font-size:12px;margin-top:4px;}
+.info-card table th{font-size:11px;padding:4px 8px;background:var(--bg);border-bottom:1px solid var(--border);}
+.info-card table td{padding:4px 8px;border-bottom:1px solid #eee;}
+.info-card pre{background:var(--bg);padding:10px;border-radius:6px;font-size:11px;overflow-x:auto;max-height:300px;overflow-y:auto;border:1px solid var(--border);}
+.info-card.full{grid-column:1/-1;}
+.tcp-table td.num{font-family:monospace;font-size:11px;}
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>Pick Recordings</h1>
+  <div class="nav">
+    <a href="/">Live Captures</a>
+    <a href="/picks">Pick Browser</a>
+    <span style="color:var(--muted);" id="pickStats">--</span>
+  </div>
+</div>
+<div class="content">
+  <div class="sidebar">
+    <h3>Date</h3>
+    <input type="date" id="dateInput" onchange="loadPicks()" style="width:100%;border:1px solid var(--border);padding:6px;border-radius:4px;">
+    <h3>Machines</h3>
+    <div id="machineList"><div class="empty" style="padding:20px;">Select a date</div></div>
+  </div>
+  <div class="main">
+    <!-- List view -->
+    <div id="listView">
+      <div class="controls">
+        <select id="filterOutcome" onchange="renderTable()">
+          <option value="">All outcomes</option>
+          <option value="success">Success only</option>
+          <option value="fail">Fail only</option>
+        </select>
+        <span id="resultCount" style="font-size:11px;color:var(--muted);"></span>
+        <span style="flex:1;"></span>
+        <button onclick="toggleAutoRefresh()" id="autoRefreshBtn">Auto-refresh: OFF</button>
+      </div>
+      <table>
+        <thead><tr>
+          <th>#</th><th>Machine</th><th>Outcome</th><th>Duration</th><th>Detections</th><th>Grips</th><th>Time</th><th>Image</th>
+        </tr></thead>
+        <tbody id="pickTable"><tr><td colspan="8" class="empty">Select a date to browse picks</td></tr></tbody>
+      </table>
+    </div>
+    <!-- Detail view -->
+    <div id="detailView">
+      <button class="back-btn" onclick="closeDetail()">&larr; Back to list</button>
+      <div id="detailContent"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let allPicks = [];
+let filterMachine = '';
+let autoRefresh = false;
+let autoRefreshTimer = null;
+
+document.getElementById('dateInput').value = new Date().toISOString().split('T')[0];
+
+function getDate() { return document.getElementById('dateInput').value; }
+
+async function loadPicks() {
+  const date = getDate();
+  const r = await fetch('/api/picks/browse?date=' + date + (filterMachine ? '&machine=' + filterMachine : ''));
+  const d = await r.json();
+  if (!d.success) return;
+  allPicks = d.picks || [];
+  renderMachines(d.machines || []);
+  renderTable();
+  document.getElementById('pickStats').textContent = allPicks.length + ' picks on ' + date;
+}
+
+function renderMachines(machines) {
+  const el = document.getElementById('machineList');
+  if (!machines.length) { el.innerHTML = '<div class="empty" style="padding:20px;">No picks</div>'; return; }
+  const counts = {};
+  allPicks.forEach(p => { counts[p._machine] = (counts[p._machine]||0) + 1; });
+  el.innerHTML = '<div class="machine-item ' + (!filterMachine?'active':'') + '" onclick="setMachine(\'\')">All<span class="cnt">' + allPicks.length + '</span></div>'
+    + machines.map(m =>
+      '<div class="machine-item ' + (filterMachine===m?'active':'') + '" onclick="setMachine(\'' + m + '\')">'
+      + m + '<span class="cnt">' + (counts[m]||0) + '</span></div>'
+    ).join('');
+}
+
+function setMachine(m) { filterMachine = m; loadPicks(); }
+
+function renderTable() {
+  const outcome = document.getElementById('filterOutcome').value;
+  let picks = allPicks.slice();
+  if (filterMachine) picks = picks.filter(p => p._machine === filterMachine);
+  if (outcome) picks = picks.filter(p => p.outcome === outcome);
+  document.getElementById('resultCount').textContent = picks.length + ' picks';
+  const tbody = document.getElementById('pickTable');
+  if (!picks.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">No picks match filter</td></tr>';
+    return;
+  }
+  tbody.innerHTML = picks.reverse().map(p => {
+    const oc = p.outcome === 'success'
+      ? '<span class="badge success">SUCCESS</span>'
+      : '<span class="badge fail">FAIL</span>';
+    const grips = (p.grip_events||[]).map(g => g.quality).join(',') || '--';
+    const thumb = p.color_file
+      ? '<img class="thumb" src="/thumb/' + p.color_file + '?w=160" loading="lazy">'
+      : '--';
+    const t = p.start_iso ? p.start_iso.split('T')[1]?.replace('Z','') : '';
+    return '<tr style="cursor:pointer;" onclick="openDetail(' + p.pick_index + ',\'' + p._machine + '\')">' +
+      '<td>' + p.pick_index + '</td>' +
+      '<td>' + (p._machine||p.machine_id) + '</td>' +
+      '<td>' + oc + '</td>' +
+      '<td>' + (p.duration_sec||0) + 's</td>' +
+      '<td>' + (p.detections||[]).length + '</td>' +
+      '<td>' + grips + '</td>' +
+      '<td>' + t + '</td>' +
+      '<td>' + thumb + '</td>' +
+      '</tr>';
+  }).join('');
+}
+
+function fmtTime(ts) {
+  if (!ts) return '--';
+  return new Date(ts * 1000).toLocaleTimeString();
+}
+
+function openDetail(idx, machine) {
+  const pick = allPicks.find(p => p.pick_index === idx && p._machine === machine);
+  if (!pick) return;
+
+  document.getElementById('listView').style.display = 'none';
+  const dv = document.getElementById('detailView');
+  dv.classList.add('open');
+  const content = document.getElementById('detailContent');
+
+  const colorImg = pick.color_file
+    ? '<img src="/data/' + pick.color_file + '" alt="Color image">'
+    : '<div class="no-img">No color image</div>';
+  const depthImg = pick.depth_file
+    ? '<img src="/data/' + pick.depth_file + '" alt="Depth image">'
+    : '<div class="no-img">No depth image</div>';
+
+  const outcomeHtml = pick.outcome === 'success'
+    ? '<span class="badge success" style="font-size:14px;padding:4px 12px;">SUCCESS</span>'
+    : '<span class="badge fail" style="font-size:14px;padding:4px 12px;">FAIL</span>';
+
+  // Grip events table
+  const gripRows = (pick.grip_events||[]).map(g =>
+    '<tr><td>' + g.quality + '</td><td>' + fmtTime(g.time) + '</td></tr>'
+  ).join('') || '<tr><td colspan="2" style="color:var(--muted);">No grip events</td></tr>';
+
+  // State log table
+  const stateRows = (pick.state_log||[]).map(s =>
+    '<tr><td>' + s.from + '</td><td>' + s.to + '</td><td>' + fmtTime(s.time) + '</td></tr>'
+  ).join('') || '<tr><td colspan="3" style="color:var(--muted);">No state transitions</td></tr>';
+
+  // TCP pose table
+  const tcpRows = (pick.tcp_log||[]).map(t =>
+    '<tr><td class="num">' + t.x.toFixed(4) + '</td><td class="num">' + t.y.toFixed(4) + '</td><td class="num">' + t.z.toFixed(4) + '</td><td>' + fmtTime(t.time) + '</td></tr>'
+  ).join('') || '<tr><td colspan="4" style="color:var(--muted);">No TCP data</td></tr>';
+
+  // Detections table
+  const detRows = (pick.detections||[]).map((d, i) =>
+    '<tr>' +
+    '<td>' + i + '</td>' +
+    '<td>' + d.class_id + '</td>' +
+    '<td>' + (d.confidence||0).toFixed(2) + '</td>' +
+    '<td class="num">' + (d.base_x||0).toFixed(3) + ', ' + (d.base_y||0).toFixed(3) + ', ' + (d.base_z||0).toFixed(3) + '</td>' +
+    '<td class="num">' + (d.physical_width||0).toFixed(3) + ' x ' + (d.physical_height||0).toFixed(3) + '</td>' +
+    '<td class="num">' + (d.depth||0).toFixed(3) + '</td>' +
+    '<td class="num">' + (d.flatness_score||0).toFixed(2) + '</td>' +
+    '<td class="num">' + (d.normal_score||0).toFixed(2) + '</td>' +
+    '<td>' + d.rect_x + ',' + d.rect_y + ' ' + d.rect_width + 'x' + d.rect_height + '</td>' +
+    '</tr>'
+  ).join('') || '<tr><td colspan="9" style="color:var(--muted);">No detections</td></tr>';
+
+  // ROS log table
+  const levelColor = {'DEBUG':'#888','INFO':'var(--blue)','WARN':'var(--orange)','ERROR':'var(--red)','FATAL':'var(--red)'};
+  const logRows = (pick.ros_logs||[]).map(l =>
+    '<tr>' +
+    '<td style="color:' + (levelColor[l.level]||'inherit') + ';font-weight:600;">' + (l.level||'') + '</td>' +
+    '<td>' + (l.node||'') + '</td>' +
+    '<td style="font-family:monospace;font-size:11px;white-space:pre-wrap;word-break:break-all;">' + (l.msg||'').replace(/</g,'&lt;') + '</td>' +
+    '<td>' + fmtTime(l.time) + '</td>' +
+    '</tr>'
+  ).join('') || '<tr><td colspan="4" style="color:var(--muted);">No logs captured</td></tr>';
+
+  const dl = '/api/picks/download/' + getDate() + '/' + machine + '/' + idx;
+
+  content.innerHTML =
+    '<div class="detail-header"><h2>Pick #' + idx + '</h2>' + outcomeHtml + '<span style="color:var(--muted);font-size:13px;margin-left:auto;">' + (pick.start_iso||'') + ' &mdash; ' + (pick.duration_sec||0) + 's</span></div>' +
+
+    '<div class="detail-images">' +
+    '<div class="img-box"><h4>Color</h4>' + colorImg + '</div>' +
+    '<div class="img-box"><h4>Depth</h4>' + depthImg + '</div>' +
+    '</div>' +
+
+    '<div class="info-grid">' +
+
+    '<div class="info-card"><h3>Pick Info</h3><dl>' +
+    '<dt>Machine</dt><dd>' + (pick.machine_id||machine) + '</dd>' +
+    '<dt>IP</dt><dd>' + (pick.machine_ip||'--') + '</dd>' +
+    '<dt>Start</dt><dd>' + (pick.start_iso||'--') + '</dd>' +
+    '<dt>End</dt><dd>' + fmtTime(pick.end_time) + '</dd>' +
+    '<dt>Duration</dt><dd>' + (pick.duration_sec||0) + 's</dd>' +
+    '<dt>Outcome</dt><dd>' + (pick.outcome||'--') + '</dd>' +
+    '<dt>Last state</dt><dd>' + (pick.last_state_str||'--') + '</dd>' +
+    '<dt>Detections</dt><dd>' + (pick.detections||[]).length + '</dd>' +
+    '</dl></div>' +
+
+    '<div class="info-card"><h3>Grip Events</h3>' +
+    '<table><thead><tr><th>Quality</th><th>Time</th></tr></thead><tbody>' + gripRows + '</tbody></table></div>' +
+
+    '<div class="info-card"><h3>State Log</h3>' +
+    '<table><thead><tr><th>From</th><th>To</th><th>Time</th></tr></thead><tbody>' + stateRows + '</tbody></table></div>' +
+
+    '<div class="info-card"><h3>TCP Pose Log</h3>' +
+    '<table class="tcp-table"><thead><tr><th>X</th><th>Y</th><th>Z</th><th>Time</th></tr></thead><tbody>' + tcpRows + '</tbody></table></div>' +
+
+    '<div class="info-card full"><h3>Detections</h3>' +
+    '<table><thead><tr><th>#</th><th>Class</th><th>Conf</th><th>Base XYZ</th><th>Size</th><th>Depth</th><th>Flat</th><th>Normal</th><th>Rect</th></tr></thead><tbody>' + detRows + '</tbody></table></div>' +
+
+    '<div class="info-card full"><h3>ROS Logs (' + (pick.ros_logs||[]).length + ')</h3>' +
+    '<div style="max-height:400px;overflow-y:auto;"><table><thead><tr><th>Level</th><th>Node</th><th>Message</th><th>Time</th></tr></thead><tbody>' + logRows + '</tbody></table></div></div>' +
+
+    '</div>' +
+
+    '<div style="margin-top:12px;"><a href="' + dl + '"><button style="background:var(--blue);color:#fff;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;">Download ZIP</button></a></div>';
+
+  window.scrollTo(0, 0);
+}
+
+function closeDetail() {
+  document.getElementById('detailView').classList.remove('open');
+  document.getElementById('listView').style.display = 'block';
+}
+
+function toggleAutoRefresh() {
+  autoRefresh = !autoRefresh;
+  const btn = document.getElementById('autoRefreshBtn');
+  if (autoRefresh) {
+    btn.textContent = 'Auto-refresh: ON';
+    autoRefreshTimer = setInterval(loadPicks, 3000);
+  } else {
+    btn.textContent = 'Auto-refresh: OFF';
+    if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+  }
+}
+
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDetail(); });
+loadPicks();
+</script>
+</body>
+</html>"""
+
+
+STATS_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CyPick Performance</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f5f5f5;color:#222;}
+.header{background:#fff;border-bottom:1px solid #ddd;padding:14px 24px;display:flex;justify-content:space-between;align-items:center;}
+.header h1{font-size:20px;font-weight:600;}
+.header .nav{display:flex;gap:16px;font-size:13px;}
+.header .nav a{color:#2563eb;text-decoration:none;}
+.header .nav a:hover{text-decoration:underline;}
+.container{max-width:1200px;margin:0 auto;padding:20px;}
+.controls{display:flex;gap:12px;align-items:center;margin-bottom:20px;}
+.controls input,.controls select{border:1px solid #ddd;padding:6px 10px;border-radius:4px;font-size:13px;}
+.controls button{background:#2563eb;color:#fff;border:none;padding:6px 14px;border-radius:4px;cursor:pointer;font-size:13px;}
+.controls button:hover{background:#1d4ed8;}
+
+/* Big numbers row */
+.kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin-bottom:24px;}
+.kpi{background:#fff;border:1px solid #ddd;border-radius:8px;padding:16px;text-align:center;}
+.kpi .value{font-size:32px;font-weight:700;line-height:1.1;}
+.kpi .label{font-size:12px;color:#666;margin-top:4px;text-transform:uppercase;letter-spacing:0.5px;}
+.kpi .sub{font-size:11px;color:#999;margin-top:2px;}
+.kpi.green .value{color:#16a34a;}
+.kpi.red .value{color:#dc2626;}
+.kpi.blue .value{color:#2563eb;}
+.kpi.amber .value{color:#ea580c;}
+
+/* Metric tables */
+.section{margin-bottom:24px;}
+.section h2{font-size:15px;font-weight:600;margin-bottom:10px;color:#444;text-transform:uppercase;letter-spacing:0.5px;}
+.metric-table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #ddd;border-radius:8px;overflow:hidden;font-size:13px;}
+.metric-table th{text-align:left;padding:10px 14px;background:#fafafa;border-bottom:1px solid #ddd;color:#666;font-size:11px;text-transform:uppercase;}
+.metric-table td{padding:10px 14px;border-bottom:1px solid #eee;}
+.metric-table tr:last-child td{border-bottom:none;}
+.metric-table .metric-name{font-weight:500;}
+.metric-table .actual{font-weight:600;font-size:14px;}
+.metric-table .target{color:#666;font-size:12px;}
+.pass{color:#16a34a;font-weight:600;}
+.fail{color:#dc2626;font-weight:600;}
+.warn{color:#ea580c;font-weight:600;}
+.status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;}
+.status-dot.green{background:#16a34a;}
+.status-dot.red{background:#dc2626;}
+.status-dot.amber{background:#ea580c;}
+.status-dot.gray{background:#999;}
+
+/* Hourly chart */
+.chart-container{background:#fff;border:1px solid #ddd;border-radius:8px;padding:16px;margin-bottom:24px;}
+.chart-container h3{font-size:13px;color:#666;margin-bottom:10px;text-transform:uppercase;}
+.bar-chart{display:flex;align-items:flex-end;gap:4px;height:120px;}
+.bar-group{display:flex;flex-direction:column;align-items:center;flex:1;}
+.bar{width:100%;min-width:20px;border-radius:3px 3px 0 0;}
+.bar.success{background:#86efac;}
+.bar.fail{background:#fca5a5;}
+.bar-label{font-size:10px;color:#666;margin-top:4px;}
+.bar-count{font-size:9px;color:#444;margin-bottom:2px;}
+
+.last-updated{text-align:right;font-size:11px;color:#999;margin-top:8px;}
+.empty-state{text-align:center;padding:60px;color:#999;font-size:14px;}
+
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>CyPick Performance Dashboard</h1>
+  <div class="nav">
+    <a href="/">Captures</a>
+    <a href="/picks">Pick Browser</a>
+    <a href="/stats">Performance</a>
+  </div>
+</div>
+<div class="container">
+  <div class="controls">
+    <label>Date:</label>
+    <input type="date" id="dateInput" onchange="load()">
+    <label>Machine:</label>
+    <select id="machineSelect" onchange="load()"><option value="">All</option></select>
+    <button onclick="load()">Refresh</button>
+    <label style="margin-left:auto;"><input type="checkbox" id="autoRefresh" onchange="toggleAuto()"> Auto-refresh</label>
+  </div>
+
+  <div id="content"><div class="empty-state">Loading...</div></div>
+  <div class="last-updated" id="lastUpdated"></div>
+</div>
+
+<script>
+document.getElementById('dateInput').value = new Date().toISOString().split('T')[0];
+let autoTimer = null;
+
+function getDate() { return document.getElementById('dateInput').value; }
+function getMachine() { return document.getElementById('machineSelect').value; }
+
+function statusFor(actual, p1gate, target) {
+  if (actual <= target) return 'green';
+  if (actual <= p1gate) return 'amber';
+  return 'red';
+}
+
+function statusLabel(actual, p1gate, target) {
+  if (actual <= target) return '<span class="pass">PASS</span>';
+  if (actual <= p1gate) return '<span class="warn">PHASE 1</span>';
+  return '<span class="fail">FAIL</span>';
+}
+
+function dotFor(s) {
+  return '<span class="status-dot ' + s + '"></span>';
+}
+
+async function load() {
+  const date = getDate();
+  const machine = getMachine();
+  const url = '/api/picks/metrics?date=' + date + (machine ? '&machine=' + machine : '');
+
+  try {
+    const r = await fetch(url);
+    const d = await r.json();
+    if (!d.success) return;
+    const m = d.metrics;
+
+    // Populate machine dropdown from browse
+    const br = await fetch('/api/picks/browse?date=' + date);
+    const bd = await br.json();
+    if (bd.success && bd.machines) {
+      const sel = document.getElementById('machineSelect');
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">All</option>' +
+        bd.machines.map(n => '<option value="' + n + '"' + (n===cur?' selected':'') + '>' + n + '</option>').join('');
+    }
+
+    if (m.total_picks === 0) {
+      document.getElementById('content').innerHTML = '<div class="empty-state">No picks recorded for ' + date + '</div>';
+      return;
+    }
+
+    // Compute statuses
+    const gripS = statusFor(m.grip_failures_per_100, 5, 2);
+    const transitS = statusFor(m.grip_lost_transit_per_100, 4, 1);
+    const visionS = statusFor(m.vision_failure_per_100, 10, 4);
+    const overallFail = m.total_picks > 0 ? ((m.failures / m.total_picks) * 100) : 0;
+
+    // KPI row
+    let html = '<div class="kpi-row">';
+    html += '<div class="kpi blue"><div class="value">' + m.total_picks + '</div><div class="label">Total Picks</div><div class="sub">' + m.uptime_hours + 'h uptime</div></div>';
+    html += '<div class="kpi ' + (m.success_rate >= 95 ? 'green' : m.success_rate >= 85 ? 'amber' : 'red') + '"><div class="value">' + m.success_rate + '%</div><div class="label">Success Rate</div><div class="sub">' + m.successes + ' ok / ' + m.failures + ' fail</div></div>';
+    html += '<div class="kpi blue"><div class="value">' + m.picks_per_hour + '</div><div class="label">Picks / Hour</div><div class="sub">' + m.avg_cycle_sec + 's avg cycle</div></div>';
+    html += '<div class="kpi ' + gripS + '"><div class="value">' + m.grip_failures_per_100 + '</div><div class="label">Drop Rate (Bin)</div><div class="sub">per 100 picks</div></div>';
+    html += '<div class="kpi ' + transitS + '"><div class="value">' + m.grip_lost_transit_per_100 + '</div><div class="label">Drop Rate (Transit)</div><div class="sub">per 100 picks</div></div>';
+    html += '<div class="kpi ' + visionS + '"><div class="value">' + m.vision_failure_per_100 + '</div><div class="label">Vision Failures</div><div class="sub">per 100 picks</div></div>';
+    html += '</div>';
+
+    // Grasp & Drop metrics table
+    html += '<div class="section"><h2>Grasp &amp; Drop Performance</h2>';
+    html += '<table class="metric-table"><thead><tr><th>Metric</th><th>Actual</th><th>Phase 1 Gate</th><th>Target</th><th>Status</th></tr></thead><tbody>';
+    html += '<tr><td class="metric-name">Drop rate — grasp to bin</td><td class="actual">' + m.grip_failures_per_100 + ' / 100</td><td class="target">&le; 5 / 100</td><td class="target">&le; 2 / 100</td><td>' + dotFor(gripS) + statusLabel(m.grip_failures_per_100, 5, 2) + '</td></tr>';
+    html += '<tr><td class="metric-name">Drop rate — bin to bagger</td><td class="actual">' + m.grip_lost_transit_per_100 + ' / 100</td><td class="target">&le; 4 / 100</td><td class="target">&le; 1 / 100</td><td>' + dotFor(transitS) + statusLabel(m.grip_lost_transit_per_100, 4, 1) + '</td></tr>';
+    html += '</tbody></table></div>';
+
+    // Vision metrics table
+    html += '<div class="section"><h2>Vision System</h2>';
+    html += '<table class="metric-table"><thead><tr><th>Metric</th><th>Actual</th><th>Phase 1 Gate</th><th>Target</th><th>Status</th></tr></thead><tbody>';
+    html += '<tr><td class="metric-name">Vision failure rate</td><td class="actual">' + m.vision_failure_per_100 + ' / 100</td><td class="target">&le; 10 / 100</td><td class="target">&le; 4 / 100</td><td>' + dotFor(visionS) + statusLabel(m.vision_failure_per_100, 10, 4) + '</td></tr>';
+    html += '<tr><td class="metric-name">Total detections processed</td><td class="actual">' + m.total_detections + '</td><td class="target" colspan="2">—</td><td>—</td></tr>';
+    html += '</tbody></table></div>';
+
+    // System health
+    html += '<div class="section"><h2>System Health</h2>';
+    html += '<table class="metric-table"><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>';
+    html += '<tr><td class="metric-name">Avg cycle time</td><td class="actual">' + m.avg_cycle_sec + ' sec</td></tr>';
+    html += '<tr><td class="metric-name">Throughput</td><td class="actual">' + m.picks_per_hour + ' picks/hr</td></tr>';
+    html += '<tr><td class="metric-name">Max success streak</td><td class="actual">' + m.max_success_streak + ' consecutive</td></tr>';
+    html += '<tr><td class="metric-name">Current streak</td><td class="actual">' + m.current_streak + '</td></tr>';
+    html += '<tr><td class="metric-name">Session uptime</td><td class="actual">' + m.uptime_hours + ' hours (' + m.uptime_sec + 's)</td></tr>';
+    html += '</tbody></table></div>';
+
+    // Hourly chart
+    const hours = Object.keys(m.hourly).sort();
+    if (hours.length > 0) {
+      const maxH = Math.max(...hours.map(h => (m.hourly[h].success||0) + (m.hourly[h].fail||0)), 1);
+      html += '<div class="chart-container"><h3>Picks by Hour</h3><div class="bar-chart">';
+      hours.forEach(h => {
+        const s = m.hourly[h].success || 0;
+        const f = m.hourly[h].fail || 0;
+        const total = s + f;
+        const sH = Math.max(2, (s / maxH) * 100);
+        const fH = Math.max(0, (f / maxH) * 100);
+        html += '<div class="bar-group">' +
+          '<div class="bar-count">' + total + '</div>' +
+          '<div style="display:flex;flex-direction:column;width:100%;align-items:stretch;">' +
+          (f > 0 ? '<div class="bar fail" style="height:' + fH + 'px;"></div>' : '') +
+          '<div class="bar success" style="height:' + sH + 'px;"></div>' +
+          '</div>' +
+          '<div class="bar-label">' + h + ':00</div></div>';
+      });
+      html += '</div><div style="margin-top:8px;font-size:11px;color:#666;"><span style="display:inline-block;width:12px;height:12px;background:#86efac;border-radius:2px;vertical-align:middle;margin-right:4px;"></span>Success <span style="display:inline-block;width:12px;height:12px;background:#fca5a5;border-radius:2px;vertical-align:middle;margin-left:12px;margin-right:4px;"></span>Fail</div></div>';
+    }
+
+    // Error history table
+    const er = await fetch('/api/events/recent?date=' + date);
+    const ed = await er.json();
+    if (ed.success && ed.events && ed.events.length > 0) {
+      const errorNames = {'DROP':'Dropped Item','BIN_EMPTY':'Empty Bin','AUTOBAGGER':'Bagger Jam'};
+      html += '<div class="section"><h2>Error History</h2>';
+      html += '<table class="metric-table"><thead><tr><th>Time</th><th>Error</th><th>Pick #</th><th>Machine</th><th>Resolution</th><th>Response Time</th></tr></thead><tbody>';
+      ed.events.slice().reverse().forEach(e => {
+        const t = e.timestamp ? e.timestamp.split('T')[1]?.replace('Z','')?.substring(0,8) : '--';
+        const name = errorNames[e.error_code] || e.error_code;
+        const action = e.action === 'fixed' ? '<span class="pass">Fixed</span>' : e.action === 'abort' ? '<span class="fail">Abort</span>' : '<span class="warn">Pending</span>';
+        const dur = e.resolution_sec ? e.resolution_sec + 's' : '--';
+        html += '<tr><td>' + t + '</td><td>' + name + '</td><td>#' + e.pick_number + '</td><td>' + (e.machine_id||'') + '</td><td>' + action + '</td><td>' + dur + '</td></tr>';
+      });
+      html += '</tbody></table></div>';
+
+      // Error metrics
+      const totalErrors = ed.events.length;
+      const aborts = ed.events.filter(e => e.action === 'abort').length;
+      const resolved = ed.events.filter(e => e.resolution_sec);
+      const avgRes = resolved.length > 0 ? Math.round(resolved.reduce((s,e) => s + e.resolution_sec, 0) / resolved.length) : 0;
+      const intervRate = m.total_picks > 0 ? (totalErrors / m.total_picks * 100).toFixed(1) : 0;
+
+      html += '<div class="section"><h2>Operator Metrics</h2>';
+      html += '<table class="metric-table"><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>';
+      html += '<tr><td class="metric-name">Intervention rate</td><td class="actual">' + intervRate + ' per 100 picks</td></tr>';
+      html += '<tr><td class="metric-name">Avg resolution time</td><td class="actual">' + avgRes + ' sec</td></tr>';
+      html += '<tr><td class="metric-name">Abort rate</td><td class="actual">' + aborts + ' / ' + totalErrors + ' errors</td></tr>';
+      html += '</tbody></table></div>';
+    }
+
+    document.getElementById('content').innerHTML = html;
+    document.getElementById('lastUpdated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+
+  } catch(e) {
+    document.getElementById('content').innerHTML = '<div class="empty-state">Error loading metrics: ' + e.message + '</div>';
+  }
+}
+
+function toggleAuto() {
+  if (document.getElementById('autoRefresh').checked) {
+    autoTimer = setInterval(load, 5000);
+  } else {
+    if (autoTimer) clearInterval(autoTimer);
+    autoTimer = null;
+  }
+}
+
+load();
+</script>
+</body>
+</html>"""
+
+
+OPERATOR_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>CyPick Operator</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f0f0;color:#222;min-height:100vh;}
+.status-bar{padding:12px 16px;text-align:center;font-size:14px;font-weight:600;color:#fff;}
+.status-bar.ok{background:#16a34a;}
+.status-bar.error{background:#dc2626;animation:pulse-bg 1.5s infinite;}
+.status-bar.idle{background:#666;}
+@keyframes pulse-bg{0%,100%{background:#dc2626;}50%{background:#991b1b;}}
+
+.main{padding:16px;max-width:600px;margin:0 auto;}
+
+/* Running state */
+.running-card{background:#fff;border-radius:12px;padding:24px;text-align:center;margin-bottom:16px;border:1px solid #ddd;}
+.running-card .big{font-size:48px;font-weight:700;color:#16a34a;}
+.running-card .label{font-size:14px;color:#666;margin-top:4px;}
+.stats-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:16px;}
+.stat{background:#fff;border-radius:10px;padding:14px;text-align:center;border:1px solid #ddd;}
+.stat .val{font-size:24px;font-weight:700;}
+.stat .lbl{font-size:11px;color:#666;text-transform:uppercase;margin-top:2px;}
+
+/* Larger per-metric blocks (successful, dropped, vision, bagger) */
+.stat-block{background:#fff;border-radius:12px;padding:16px 20px;margin-bottom:10px;border-left:6px solid #ddd;display:flex;align-items:center;justify-content:space-between;gap:12px;}
+.stat-block.success{border-left-color:#16a34a;}
+.stat-block.ok{border-left-color:#16a34a;}
+.stat-block.warn{border-left-color:#ea580c;}
+.stat-block.bad{border-left-color:#dc2626;}
+.stat-block .block-val{font-size:36px;font-weight:700;line-height:1;min-width:60px;text-align:right;}
+.stat-block.success .block-val{color:#16a34a;}
+.stat-block.ok .block-val{color:#222;}
+.stat-block.warn .block-val{color:#ea580c;}
+.stat-block.bad .block-val{color:#dc2626;}
+.stat-block .block-label{flex:1;font-size:16px;font-weight:600;color:#444;}
+.stat-block .block-pct{font-size:18px;font-weight:600;color:#666;min-width:60px;text-align:right;}
+
+/* Error state */
+.error-card{background:#dc2626;color:#fff;border-radius:16px;padding:28px 20px;text-align:center;margin-bottom:20px;}
+.error-card h1{font-size:28px;margin-bottom:8px;}
+.error-card .detail{font-size:16px;opacity:0.9;margin-bottom:6px;}
+.error-card .timer{font-size:36px;font-weight:700;margin:16px 0;}
+.error-actions{display:flex;flex-direction:column;gap:12px;margin-top:20px;}
+.error-actions button{padding:18px;border:none;border-radius:12px;font-size:18px;font-weight:700;cursor:pointer;-webkit-tap-highlight-color:transparent;}
+.btn-fixed{background:#fff;color:#16a34a;}
+.btn-fixed:active{background:#dcfce7;}
+.btn-abort{background:rgba(0,0,0,0.25);color:#fff;border:2px solid rgba(255,255,255,0.5) !important;}
+.btn-abort:active{background:rgba(0,0,0,0.4);}
+
+/* History */
+.history{margin-top:16px;}
+.history h3{font-size:13px;color:#666;text-transform:uppercase;margin-bottom:8px;}
+.history-item{background:#fff;border-radius:8px;padding:10px 14px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;border:1px solid #ddd;font-size:13px;}
+.history-item .err-name{font-weight:600;}
+.history-item .resolution{font-size:12px;}
+.history-item .resolution.fixed{color:#16a34a;}
+.history-item .resolution.abort{color:#dc2626;}
+.empty{text-align:center;color:#999;padding:40px;font-size:14px;}
+.reset-btn{display:block;width:100%;padding:14px;background:#fff;border:2px solid #ddd;border-radius:10px;font-size:15px;font-weight:600;color:#666;cursor:pointer;margin-top:16px;-webkit-tap-highlight-color:transparent;}
+.reset-btn:active{background:#fee2e2;border-color:#dc2626;color:#dc2626;}
+.reset-msg{text-align:center;font-size:13px;color:#999;margin-top:6px;}
+</style>
+</head>
+<body>
+<div class="status-bar idle" id="statusBar">Connecting...</div>
+<div class="main">
+  <div id="content"><div class="empty">Loading...</div></div>
+  <div class="history" id="history"></div>
+  <button class="reset-btn" onclick="resetRobot()">Reset Robot to Home</button>
+  <div class="reset-msg" id="resetMsg"></div>
+</div>
+
+<script>
+const ERROR_NAMES = {'DROP':'Dropped Item','BIN_EMPTY':'Empty Bin','AUTOBAGGER':'Bagger Jam'};
+let _errorStart = {};
+
+async function poll() {
+  try {
+    // Check for pending errors
+    const er = await fetch('/api/events/pending');
+    const ed = await er.json();
+
+    if (ed.success && ed.events && ed.events.length > 0) {
+      // ERROR STATE
+      const e = ed.events[0];
+      if (!_errorStart[e.event_id]) _errorStart[e.event_id] = Date.now();
+      const elapsed = Math.round((Date.now() - _errorStart[e.event_id]) / 1000);
+      const mins = Math.floor(elapsed / 60);
+      const secs = elapsed % 60;
+      const timerStr = (mins > 0 ? mins + 'm ' : '') + secs + 's';
+      const name = ERROR_NAMES[e.error_code] || e.error_code;
+
+      document.getElementById('statusBar').className = 'status-bar error';
+      document.getElementById('statusBar').textContent = 'ERROR — Action Required';
+
+      document.getElementById('content').innerHTML =
+        '<div class="error-card">' +
+        '<h1>' + name + '</h1>' +
+        '<div class="detail">Pick #' + e.pick_number + ' &mdash; ' + (e.machine_id||'') + '</div>' +
+        '<div class="timer">' + timerStr + '</div>' +
+        '<div class="error-actions">' +
+        '<button class="btn-fixed" onclick="resolve(\'' + e.event_id + '\',\'fixed\')">Fixed - Resume Picking</button>' +
+        '<button class="btn-abort" onclick="resolve(\'' + e.event_id + '\',\'abort\')">Abort - Stop &amp; Release Bin</button>' +
+        '</div></div>';
+      return;
+    }
+
+    // RUNNING STATE — show quick stats
+    const date = new Date().toISOString().split('T')[0];
+    const mr = await fetch('/api/picks/metrics?date=' + date);
+    const md = await mr.json();
+    const m = md.success ? md.metrics : {};
+
+    document.getElementById('statusBar').className = 'status-bar ok';
+    document.getElementById('statusBar').textContent = 'Running';
+
+    if (!m.total_picks) {
+      document.getElementById('content').innerHTML =
+        '<div class="running-card"><div class="big">0</div><div class="label">picks today</div></div>' +
+        '<div class="empty">Waiting for picks...</div>';
+    } else {
+      const dropPct = m.drop_events_pct || 0;
+      const visionPct = m.vision_events_pct || 0;
+      const bagPct = m.autobagger_events_pct || 0;
+      const successPct = m.success_rate || 0;
+      document.getElementById('content').innerHTML =
+        '<div class="running-card"><div class="big">' + m.total_picks + '</div><div class="label">picks today</div></div>' +
+
+        '<div class="stat-block success"><div class="block-val">' + m.successes + '</div>' +
+        '<div class="block-label">Successful</div><div class="block-pct">' + successPct + '%</div></div>' +
+
+        '<div class="stat-block ' + (dropPct > 5 ? 'bad' : dropPct > 2 ? 'warn' : 'ok') + '">' +
+        '<div class="block-val">' + (m.drop_events || 0) + '</div>' +
+        '<div class="block-label">Dropped</div><div class="block-pct">' + dropPct + '%</div></div>' +
+
+        '<div class="stat-block ' + (visionPct > 10 ? 'bad' : visionPct > 4 ? 'warn' : 'ok') + '">' +
+        '<div class="block-val">' + (m.vision_events || 0) + '</div>' +
+        '<div class="block-label">Vision Failures</div><div class="block-pct">' + visionPct + '%</div></div>' +
+
+        '<div class="stat-block ' + (bagPct > 5 ? 'bad' : bagPct > 2 ? 'warn' : 'ok') + '">' +
+        '<div class="block-val">' + (m.autobagger_events || 0) + '</div>' +
+        '<div class="block-label">Bagger Failures</div><div class="block-pct">' + bagPct + '%</div></div>' +
+
+        '<div class="stats-row">' +
+        '<div class="stat"><div class="val">' + m.picks_per_hour + '</div><div class="lbl">Per Hour</div></div>' +
+        '<div class="stat"><div class="val">' + m.avg_cycle_sec + 's</div><div class="lbl">Avg Cycle</div></div>' +
+        '<div class="stat"><div class="val">' + m.max_success_streak + '</div><div class="lbl">Best Streak</div></div>' +
+        '</div>';
+    }
+
+    // Load error history
+    const hr = await fetch('/api/events/recent?date=' + date);
+    const hd = await hr.json();
+    const hist = document.getElementById('history');
+    if (hd.success && hd.events && hd.events.length > 0) {
+      let hhtml = '<h3>Recent Errors</h3>';
+      hd.events.slice().reverse().slice(0, 10).forEach(ev => {
+        const t = ev.timestamp ? ev.timestamp.split('T')[1]?.replace('Z','')?.substring(0,5) : '';
+        const name = ERROR_NAMES[ev.error_code] || ev.error_code;
+        const act = ev.action === 'fixed' ? '<span class="resolution fixed">Fixed</span>'
+                  : ev.action === 'abort' ? '<span class="resolution abort">Abort</span>'
+                  : '<span class="resolution">Pending</span>';
+        const dur = ev.resolution_sec ? ev.resolution_sec + 's' : '';
+        hhtml += '<div class="history-item"><span><span class="err-name">' + name + '</span> #' + ev.pick_number + ' &mdash; ' + t + '</span><span>' + act + ' ' + dur + '</span></div>';
+      });
+      hist.innerHTML = hhtml;
+    } else {
+      hist.innerHTML = '';
+    }
+
+  } catch(e) {
+    document.getElementById('statusBar').className = 'status-bar idle';
+    document.getElementById('statusBar').textContent = 'Disconnected';
+  }
+}
+
+async function resolve(eventId, action) {
+  try {
+    await fetch('/api/events/' + eventId + '/resolve', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: action})
+    });
+    delete _errorStart[eventId];
+    poll();
+  } catch(e) {
+    alert('Failed: ' + e.message);
+  }
+}
+
+async function resetRobot() {
+  const msg = document.getElementById('resetMsg');
+  msg.textContent = 'Resetting...';
+  try {
+    const r = await fetch('/api/picker/reset', {method: 'POST'});
+    const d = await r.json();
+    msg.textContent = d.success ? 'Reset complete' : ('Reset failed: ' + d.message);
+    setTimeout(() => { msg.textContent = ''; }, 3000);
+    poll();
+  } catch(e) {
+    msg.textContent = 'Reset failed: ' + e.message;
+  }
+}
+
+poll();
+setInterval(poll, 2000);
+</script>
+</body>
+</html>"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Training Image Upload Server')
+    parser.add_argument('--port', type=int, default=9090, help='Port to listen on')
+    parser.add_argument('--host', default='0.0.0.0', help='Host to bind to')
+    parser.add_argument('--data-dir', default='./data', help='Directory to save uploads')
+    args = parser.parse_args()
+
+    global DATA_DIR, PICKS_DIR, EVENTS_DIR
+    DATA_DIR = Path(args.data_dir)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PICKS_DIR = DATA_DIR / 'picks'
+    PICKS_DIR.mkdir(parents=True, exist_ok=True)
+    EVENTS_DIR = DATA_DIR / 'events'
+    EVENTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    print(f'Training Upload Server starting on http://{args.host}:{args.port}')
+    print(f'Data directory: {DATA_DIR.resolve()}')
+    app.run(host=args.host, port=args.port, debug=False, threaded=True)
+
+
+if __name__ == '__main__':
+    main()

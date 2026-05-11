@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""
+api_node — HTTP gateway between the WMS / operator UI and the ROS pick stack.
+
+Runs a Flask app (port from `api_node.flask_port`) alongside a background
+rclpy node. The Flask side accepts WMS pick requests at POST /api/line_item
+and forwards them as a `/pick` (LineItem) service call to the picker node.
+The background rclpy node subscribes to `/robot_ready` and
+`/autobagger_connected` so the HTTP side can answer readiness queries
+without blocking on a service.
+
+Also proxies a few dashboard/operator paths to the upload/events server
+(`api_node.upload_url`) and `/picker/reset` to the dashboard. Timeouts for
+those proxies come from `api_node.http_*_timeout_sec`.
+
+The `/pick` call creates a *temporary* rclpy node per request and tears it
+down in `finally` — Flask request threads do not share a persistent client.
+"""
+import os
+import rclpy
+from rclpy.node import Node
+from rclpy.executors import SingleThreadedExecutor
+from flask import Flask, request, jsonify, Response, send_file
+from cypick_msgs.srv import LineItem
+from std_msgs.msg import Bool, String
+from std_srvs.srv import Trigger
+import threading
+import requests
+
+app = Flask(__name__)
+_logger = rclpy.logging.get_logger('api_node')
+
+# --- Background ROS subscriber for system state ---
+# All state keys read by /api/operator/status and /api/line_item preflight.
+_state = {
+    'robot_ready': False,
+    'autobagger_connected': False,
+    'autobagger_mode_on': False,
+    'robot_moving': False,
+    'bin_present': False,
+    'robot_mode': None,             # verbatim "Robotmode: RUNNING" from UR dashboard
+    'robot_safety_status': None,    # verbatim "Safetystatus: NORMAL"
+    'robot_program_state': None,    # verbatim "PLAYING /programs/cypick.urp"
+    'picker_state': None,           # from /picker/state (String)
+}
+_api_config = {}  # populated in main() from ROS2 parameters
+
+# Path to the operator HTML served at `/operator`. Set in main() from
+# api_node.operator_html_path — absolute so it works in dev + installed trees.
+_operator_html_path = '/home/ros2/autobag/web/operator.html'
+
+# Operator screen proxy targets — overridden from ROS params in main()
+UPLOAD_URL = 'http://localhost:9091'
+DASHBOARD_URL = 'http://localhost:8080'
+
+
+# Whitelisted lifecycle actions. The operator page can only POST these to
+# /api/robot/lifecycle/<action>; anything else returns 404. Each maps to a
+# Trigger service on robot_server that talks to the UR Dashboard Server.
+_LIFECYCLE_ACTIONS = {
+    'cold_start':             '/robot/cold_start',
+    'power_off':              '/robot/power_off',
+    'unlock_protective_stop': '/robot/unlock_protective_stop',
+}
+
+
+class StateListener(Node):
+    def __init__(self):
+        super().__init__('api_state_listener')
+        # Bool topics
+        self.create_subscription(Bool, '/robot_ready', self._on_robot_ready, 10)
+        self.create_subscription(Bool, '/autobagger_connected', self._on_autobagger, 10)
+        self.create_subscription(Bool, '/robot_moving', self._on_robot_moving, 10)
+        self.create_subscription(Bool, '/bin_present', self._on_bin_present, 10)
+        # String topics — robot lifecycle (from robot_server Dashboard poller)
+        self.create_subscription(String, '/robot/mode', self._on_robot_mode, 10)
+        self.create_subscription(String, '/robot/safety_status', self._on_safety_status, 10)
+        self.create_subscription(String, '/robot/program_state', self._on_program_state, 10)
+        # Picker phase
+        self.create_subscription(String, '/picker/state', self._on_picker_state, 10)
+
+    def _on_robot_ready(self, msg):
+        _state['robot_ready'] = msg.data
+
+    def _on_autobagger(self, msg):
+        _state['autobagger_connected'] = msg.data
+
+    def _on_robot_moving(self, msg):
+        _state['robot_moving'] = msg.data
+
+    def _on_bin_present(self, msg):
+        _state['bin_present'] = msg.data
+
+    def _on_robot_mode(self, msg):
+        _state['robot_mode'] = msg.data
+
+    def _on_safety_status(self, msg):
+        _state['robot_safety_status'] = msg.data
+
+    def _on_program_state(self, msg):
+        _state['robot_program_state'] = msg.data
+
+    def _on_picker_state(self, msg):
+        _state['picker_state'] = msg.data
+
+_state_node = None
+_state_executor = None
+
+def _spin_state_listener():
+    global _state_node, _state_executor
+    _state_node = StateListener()
+    _state_executor = SingleThreadedExecutor()
+    _state_executor.add_node(_state_node)
+    _state_executor.spin()
+
+
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Methods'] = 'POST, GET, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
+    return response
+
+
+@app.route('/api/line_item', methods=['OPTIONS'])
+def handle_options():
+    return '', 204
+
+
+
+@app.route('/api/line_item', methods=['POST'])
+def line_item():
+    try:
+        # Extract request data
+        data = request.get_json()
+        _logger.info('----------------------------------------------------------')
+        _logger.info(f"Received line item request via REST API from WMS: {data}")
+        
+        if not data:
+            return jsonify({'success': False, 'message': 'No JSON data received'}), 400
+
+        # --- Pre-flight checks ---
+        if not _state['robot_ready']:
+            _logger.warn("REJECTED: robot not ready")
+            return jsonify({'success': False, 'message': 'No robot connected'}), 503
+
+        zpl_data_base64_check = data.get('zpl_data_base64', '') or ''
+        pick_current_check = int(data.get('pick_current', 1))
+        pick_total_check = int(data.get('pick_total', 1))
+        if zpl_data_base64_check:
+            if not _state['autobagger_connected']:
+                _logger.warn("REJECTED: autobagger not connected, ZPL label not sent")
+                return jsonify({'success': False, 'message': 'Autobagger not connected, no ZPL label sent'}), 503
+            _state['autobagger_mode_on'] = True
+        elif pick_current_check != pick_total_check:
+            _state['autobagger_mode_on'] = False
+            _logger.info(f"No ZPL and pick {pick_current_check}/{pick_total_check}, autobagger_mode_on set to False")
+
+        # Required
+        sku = data.get('sku')
+        quantity = data.get('quantity')
+        
+        # Validate required fields
+        if sku is None:
+            return jsonify({'success': False, 'message': 'Missing required field: sku'}), 400
+        if quantity is None:
+            return jsonify({'success': False, 'message': 'Missing required field: quantity'}), 400
+
+        # Optional with defaults
+        pick_current = data.get('pick_current', 1)
+        pick_total = data.get('pick_total', 1)
+
+        # Dimensions mapping:
+        # - API provides width, length, height (in dimensional_units)
+        # - Our LineItem expects width + depth (use length -> depth)
+        expected_width = float(data.get('width', 0.0) or 0.0)
+        expected_length = float(data.get('length', 0.0) or 0.0)
+
+        # Units & tolerance (optional)
+        units = (data.get('dimensional_units') or data.get('units') or '').strip().lower()
+        if units not in {'mm', 'in', 'm'}:
+            # Treat invalid/empty as "none": downstream will disable the size gate
+            units = None
+
+        tolerance_pct = data.get('tolerance_pct', None)
+        if tolerance_pct is not None:
+            try:
+                tolerance_pct = float(tolerance_pct)
+                if tolerance_pct <= 0.0:
+                    tolerance_pct = None
+            except (TypeError, ValueError):
+                tolerance_pct = None
+
+        # Other ancillary fields (ignored by the ROS service but accepted by API)
+        zpl_data_base64 = data.get('zpl_data_base64', '') or ''
+        # weight & weight_units are accepted in JSON but not used here
+        # height is currently unused by LineItem
+
+        # Call the line item service
+        result = call_line_item_service(
+            sku=sku,
+            quantity=quantity,
+            pick_current=pick_current,
+            pick_total=pick_total,
+            expected_width=expected_width,
+            expected_length=expected_length,
+            zpl_data_base64=zpl_data_base64,
+            units=units,
+            tolerance_pct=tolerance_pct,
+            autobagger_mode=_state['autobagger_mode_on'],
+        )
+
+        if result:
+            if int(pick_current) == int(pick_total):
+                _state['autobagger_mode_on'] = False
+                _logger.info(f"End of order (pick {pick_current}/{pick_total}), autobagger_mode_on reset to False")
+            return jsonify({
+                'success': result.success,
+                'message': result.message
+            })
+        else:
+            return jsonify({
+                'success': False,
+                'message': 'Service call failed or timed out'
+            }), 500
+
+    except (ValueError, TypeError) as e:
+        _logger.error(f"Validation error: {e}")
+        return jsonify({'success': False, 'message': f'Invalid data type: {str(e)}'}), 400
+    except Exception as e:
+        _logger.error(f"Error processing request: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    from cypick.version import BUILD_STRING
+    return jsonify({'status': 'healthy', 'service': 'api_bridge', 'build_string': BUILD_STRING})
+
+
+# -----------------------------------------------------------------
+# Operator screen — served from api_node, proxies to upload/dashboard
+# -----------------------------------------------------------------
+
+@app.route('/')
+@app.route('/operator')
+def operator_page():
+    """Serve the operator UI from web/operator.html.
+
+    The file path is configurable (api_node.operator_html_path) so the same
+    Flask route works from the source tree and from an installed deploy. No
+    embedded fallback — if the file isn't at the configured path we return
+    a 500 so the misconfiguration is loud rather than papered over.
+    """
+    path = _operator_html_path
+    if not path or not os.path.isfile(path):
+        return Response(
+            f'operator.html not found at {path!r}. Set api_node.operator_html_path.',
+            status=500, mimetype='text/plain')
+    return send_file(path, mimetype='text/html')
+
+
+# -----------------------------------------------------------------
+# Operator status readback + lifecycle actions (cold_start, power_off,
+# unlock_protective_stop). Everything the operator page needs flows through
+# these two endpoints — the browser never talks to ROS directly.
+# -----------------------------------------------------------------
+
+@app.route('/api/operator/status', methods=['GET'])
+def operator_status():
+    return jsonify(
+        mode=_state.get('robot_mode'),
+        safety=_state.get('robot_safety_status'),
+        program=_state.get('robot_program_state'),
+        robot_ready=_state.get('robot_ready'),
+        robot_moving=_state.get('robot_moving'),
+        bin_present=_state.get('bin_present'),
+        autobagger_connected=_state.get('autobagger_connected'),
+        picker_state=_state.get('picker_state'),
+    )
+
+
+def _call_trigger(service_name, wait_timeout, call_timeout):
+    """Temp-node Trigger call (same pattern as /pick). Returns (ok, message)."""
+    node = None
+    try:
+        node = rclpy.create_node('temp_lifecycle_client')
+        client = node.create_client(Trigger, service_name)
+        if not client.wait_for_service(timeout_sec=wait_timeout):
+            return False, f'service {service_name} not available'
+        future = client.call_async(Trigger.Request())
+        rclpy.spin_until_future_complete(node, future, timeout_sec=call_timeout)
+        if not future.done():
+            return False, f'service {service_name} timed out after {call_timeout:.0f}s'
+        resp = future.result()
+        return bool(resp.success), str(resp.message)
+    except Exception as e:
+        return False, f'service {service_name} error: {e}'
+    finally:
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+
+
+@app.route('/api/robot/lifecycle/<action>', methods=['POST'])
+def robot_lifecycle(action):
+    service = _LIFECYCLE_ACTIONS.get(action)
+    if service is None:
+        return jsonify(success=False, message=f'unknown action: {action}'), 404
+    wait_timeout = float(_api_config.get('service_wait_timeout', 2.0))
+    # cold_start chains 4 dashboard stages with a 30s internal budget; give
+    # the HTTP call a bit more. Other lifecycle calls finish quickly.
+    call_timeout = 40.0 if action == 'cold_start' else 10.0
+    ok, msg = _call_trigger(service, wait_timeout, call_timeout)
+    _logger.info(f'lifecycle /{action} -> ok={ok}, msg={msg!r}')
+    return jsonify(success=ok, message=msg)
+
+
+@app.route('/api/events/pending', methods=['GET'])
+def proxy_events_pending():
+    try:
+        r = requests.get(f'{UPLOAD_URL}/api/events/pending',
+                         params=request.args,
+                         timeout=_api_config.get('http_upstream_timeout_sec', 5.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 502
+
+
+@app.route('/api/events/recent', methods=['GET'])
+def proxy_events_recent():
+    try:
+        r = requests.get(f'{UPLOAD_URL}/api/events/recent',
+                         params=request.args,
+                         timeout=_api_config.get('http_upstream_timeout_sec', 5.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 502
+
+
+@app.route('/api/events/<event_id>/resolve', methods=['POST'])
+def proxy_events_resolve(event_id):
+    try:
+        r = requests.post(f'{UPLOAD_URL}/api/events/{event_id}/resolve',
+                          json=request.get_json(),
+                          timeout=_api_config.get('http_form_resolve_timeout_sec', 10.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 502
+
+
+@app.route('/api/picks/metrics', methods=['GET'])
+def proxy_picks_metrics():
+    try:
+        r = requests.get(f'{UPLOAD_URL}/api/picks/metrics',
+                         params=request.args,
+                         timeout=_api_config.get('http_upstream_timeout_sec', 5.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 502
+
+
+@app.route('/api/picker/reset', methods=['POST'])
+def proxy_picker_reset():
+    try:
+        r = requests.post(f'{DASHBOARD_URL}/api/ros/service/trigger',
+                          json={'service': '/picker/reset'},
+                          timeout=_api_config.get('http_picker_reset_timeout_sec', 30.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, message=str(e)), 502
+
+
+
+
+# call ROS2 /line_item service
+def call_line_item_service(
+    sku,
+    quantity,
+    pick_current,
+    pick_total,
+    expected_width,
+    expected_length,
+    zpl_data_base64,
+    units=None,
+    tolerance_pct=None,
+    autobagger_mode=False,
+):
+    """Call the ROS2 /pick service - creates a temporary node for each call."""
+    node = None
+    try:
+        # Create temporary node and client
+        node = rclpy.create_node('temp_pick_client')
+        client = node.create_client(LineItem, '/pick')
+        
+        # Wait for service to be available
+        # Service timeouts from module-level config (set in main())
+        _svc_wait = _api_config.get('service_wait_timeout', 2.0)
+        _svc_call = _api_config.get('service_call_timeout', 160.0)
+
+        if not client.wait_for_service(timeout_sec=_svc_wait):
+            _logger.error("ROS2 /pick service not available")
+            return None
+        
+        # Create and populate service request
+        req = LineItem.Request()
+        req.sku = str(sku)
+        req.quantity = int(quantity)
+        req.pick_current = int(pick_current)
+        req.pick_total = int(pick_total)
+        req.expected_width = float(expected_width)
+        req.expected_length = float(expected_length)
+        req.zpl_data_base64 = str(zpl_data_base64)
+        req.autobagger_mode = bool(autobagger_mode)
+
+        # Optional fields (only set if they exist on the request type)
+        # Units: "mm" | "in" | "m"
+        if hasattr(req, 'units') and units is not None:
+            req.units = str(units).strip().lower()
+        if hasattr(req, 'tolerance_pct') and (tolerance_pct is not None):
+            req.tolerance_pct = float(tolerance_pct)
+
+        _logger.info(
+            "Calling ROS2 /pick: "
+            f"SKU={req.sku}, Qty={req.quantity}, Pick {req.pick_current}/{req.pick_total}, "
+            f"Expected Width={req.expected_width}, Expected Length={req.expected_length}, "
+            f"Units={getattr(req, 'units', '(n/a)')}, Tol%={getattr(req, 'tolerance_pct', '(n/a)')}"
+        )
+        # Call service and wait for result
+        future = client.call_async(req)
+        rclpy.spin_until_future_complete(node, future, timeout_sec=_svc_call)
+        
+        if future.done():
+            result = future.result()
+            _logger.info(f"Service response: success={result.success}, message={result.message}")
+            return result
+        else:
+            _logger.error("Service call timed out")
+            return None
+            
+    except Exception as e:
+        _logger.error(f"Exception during service call: {e}")
+        return None
+    finally:
+        # Always clean up the node
+        if node is not None:
+            node.destroy_node()
+
+
+
+
+
+
+def main(args=None):
+    """Entry point for ROS2 run command"""
+    global _api_config
+    from cypick.singleton import acquire_lock
+    acquire_lock('api_node')
+    # Initialize ROS2
+    rclpy.init(args=args)
+
+    # Load config via a temporary ROS2 node so launch param files work
+    _cfg_node = rclpy.create_node('api_node_config')
+    def _p(name, default):
+        _cfg_node.declare_parameter(name, default)
+        return _cfg_node.get_parameter(name).value
+
+    flask_host = _p('api_node.flask_host', '0.0.0.0')
+    flask_port = _p('api_node.flask_port', 5000)
+    _api_config = {
+        'service_wait_timeout': _p('api_node.service_wait_timeout', 2.0),
+        'service_call_timeout': _p('api_node.service_call_timeout', 160.0),
+        'http_upstream_timeout_sec': float(
+            _p('api_node.http_upstream_timeout_sec', 5.0)),
+        'http_form_resolve_timeout_sec': float(
+            _p('api_node.http_form_resolve_timeout_sec', 10.0)),
+        'http_picker_reset_timeout_sec': float(
+            _p('api_node.http_picker_reset_timeout_sec', 30.0)),
+    }
+    global UPLOAD_URL, DASHBOARD_URL, _operator_html_path
+    UPLOAD_URL = _p('api_node.upload_url', UPLOAD_URL)
+    DASHBOARD_URL = _p('api_node.dashboard_url', DASHBOARD_URL)
+    _operator_html_path = _p('api_node.operator_html_path', _operator_html_path)
+    _cfg_node.destroy_node()
+
+    # Start background state listener
+    t = threading.Thread(target=_spin_state_listener, daemon=True)
+    t.start()
+
+    from cypick.version import log_version_banner_plain
+    log_version_banner_plain(_logger.info)
+    _logger.info(f"Starting Flask server on {flask_host}:{flask_port}")
+    _logger.info("Waiting for ROS2 /pick service to become available...")
+
+    try:
+        app.run(host=flask_host, port=flask_port)
+    except KeyboardInterrupt:
+        _logger.info("Shutting down...")
+    finally:
+        if _state_executor is not None:
+            _state_executor.shutdown()
+        if _state_node is not None:
+            _state_node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

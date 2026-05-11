@@ -1,0 +1,6 @@
+source;share/cypick/hook/pythonpath.ps1
+source;share/cypick/hook/pythonpath.dsv
+source;share/cypick/hook/pythonpath.sh
+source;share/cypick/hook/ament_prefix_path.ps1
+source;share/cypick/hook/ament_prefix_path.dsv
+source;share/cypick/hook/ament_prefix_path.sh

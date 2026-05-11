@@ -1,0 +1,11 @@
+---
+name: robot_server live path is C++
+description: autobag's live robot_server_node is the C++ cypick_robot_server package, not the Python cypick/robot_server.py
+type: project
+originSessionId: 066683f9-cdf8-4a40-8463-c258b303745b
+---
+The live `robot_server_node` on the autobag cell is the **C++** `src/cypick_robot_server/` package (`ros2 run cypick_robot_server robot_server_node`), not the Python `src/cypick/cypick/robot_server.py`.
+
+**Why:** Confirmed 2026-04-19 via `ps` and `ros2 service list`. Only the C++ node was on the bus; the Python file had a stale docstring claiming the opposite. The UR Dashboard Server lifecycle features (cold_start, power_off, unlock_protective_stop, /robot/mode topic, etc.) landed first in the Python file in commit 11dad6f — which meant they weren't live until ported to C++ on 2026-04-19.
+
+**How to apply:** When adding or changing robot_server behaviour (services, topics, Dashboard calls, parameter handling), land the change in **both** files until one is retired, or confirm which path the launcher actually runs *before* editing. Don't trust the Python module docstring on "production path" — verify with `ros2 node info /robot_server_node` or `ps -ef | grep robot_server`.

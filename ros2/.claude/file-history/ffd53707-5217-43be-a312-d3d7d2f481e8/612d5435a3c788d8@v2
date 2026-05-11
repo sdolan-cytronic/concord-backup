@@ -1,0 +1,33 @@
+name: CyPick Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: self-hosted
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python test dependencies
+        run: pip install --user pytest pyyaml
+
+      - name: Build ROS2 packages
+        run: |
+          source /opt/ros/humble/setup.bash
+          colcon build --base-paths src --build-base /tmp/autobag_ci_build --install-base /tmp/autobag_ci_install
+
+      - name: Run unit tests
+        run: |
+          source /opt/ros/humble/setup.bash
+          source /tmp/autobag_ci_install/setup.bash
+          python3 -m pytest \
+            src/cypick/test/test_best_pick_logic.py \
+            src/cypick/test/test_urscript_generator.py \
+            src/cypick/test/test_rvec_to_quat.py \
+            src/cypick/test/test_line_item_equivalence.py \
+            -v

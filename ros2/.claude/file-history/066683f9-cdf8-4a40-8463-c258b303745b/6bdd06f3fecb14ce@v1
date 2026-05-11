@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+import subprocess
+import threading
+import time
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import Bool, String
+
+VALID_STATES = ('stopped', 'error', 'paused', 'running', 'off')
+STATE_MAP = {'stopped': 'S', 'error': 'E', 'paused': 'P', 'running': 'R', 'off': 'O'}
+
+
+class BinPresentNode(Node):
+    def __init__(self):
+        super().__init__('opta_bin_present_node')
+        self.declare_parameter('port', '/dev/arduino_opta')
+        self.declare_parameter('baud', 115200)
+
+        self.port = self.get_parameter('port').value
+        self.baud = self.get_parameter('baud').value
+
+        self.pub = self.create_publisher(Bool, 'bin_present', 10)
+        self.latest = None
+        self.lock = threading.Lock()
+
+        self.fd = None
+        self.fd_lock = threading.Lock()
+
+        self.create_subscription(String, 'andon/state', self._on_state, 10)
+        self.create_subscription(Bool, 'andon/buzzer', self._on_buzzer, 10)
+
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader.start()
+        self.timer = self.create_timer(0.1, self.tick)
+
+    def _read_loop(self):
+        while rclpy.ok():
+            try:
+                subprocess.run(
+                    ['stty', '-F', self.port, str(self.baud), 'raw', '-echo', '-hupcl'],
+                    check=True, capture_output=True,
+                )
+                self.get_logger().info(f'Connected to {self.port}')
+                f = open(self.port, 'r+b', buffering=0)
+                with self.fd_lock:
+                    self.fd = f
+                try:
+                    while rclpy.ok():
+                        line = f.readline().strip()
+                        if line in (b'0', b'1'):
+                            with self.lock:
+                                self.latest = line == b'1'
+                finally:
+                    with self.fd_lock:
+                        self.fd = None
+                    f.close()
+            except OSError as e:
+                self.get_logger().warn(f'Serial error: {e}, retrying...')
+                time.sleep(2)
+
+    def _write(self, data):
+        with self.fd_lock:
+            if self.fd is None:
+                return
+            try:
+                self.fd.write(data)
+            except OSError as e:
+                self.get_logger().warn(f'Serial write failed: {e}')
+
+    def _on_state(self, msg):
+        key = msg.data.strip().lower()
+        if key in STATE_MAP:
+            self._write(f'{STATE_MAP[key]}\n'.encode())
+        else:
+            self.get_logger().warn(f'Unknown andon state: {msg.data!r}')
+
+    def _on_buzzer(self, msg):
+        self._write(f'Z{1 if msg.data else 0}\n'.encode())
+
+    def tick(self):
+        with self.lock:
+            val = self.latest
+        if val is not None:
+            msg = Bool()
+            msg.data = val
+            self.pub.publish(msg)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = BinPresentNode()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

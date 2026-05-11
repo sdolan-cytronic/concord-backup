@@ -1,0 +1,47 @@
+# filepath: /home/ashley/dell_ws/src/smart_pick/config/detection_server_config.yaml
+/**:
+  ros__parameters:
+    detection_server:
+      api_key: '8rZEZ0P9ugiJuhxdOVBc'
+      workspace_name: 'carton-eez7p'
+      #workflow_id: 'custom-workflow'
+      workflow_id: 'wholesalebb'
+      #workflow_id: 'glowming'
+      roi: [0, 0, -1, -1]  # Example ROI: [x, y, width, height]
+      api_url: 'http://10.64.17.233:9001'
+      # api_url: 'https://serverless.roboflow.com'
+      # ROI Configuration
+      roi_x: 250          # x coordinate of top-left corner
+      roi_y: 4          # y coordinate of top-left corner
+      roi_width: 900   # width of ROI (-1 for full image width)
+      roi_height: 610   # height of ROI (-1 for full image height)
+#      {
+#        "roi": {
+#          "x": 220,
+#          "y": 4,
+#          "width": 897,
+#          "height": 603
+#        }
+#      }
+
+      # Plane Fitting Parameters for Pose Estimation
+      plane_region_scale: 1.5        # Scale factor for sampling region around detection (1.0 = exact bbox, 1.5 = 50% larger)
+      plane_min_points: 50           # Minimum 3D points required for plane fitting
+      ransac_threshold: 0.01         # RANSAC distance threshold in meters (1cm tolerance)
+      ransac_max_iterations: 1000    # Maximum RANSAC iterations for plane fitting
+      ransac_min_samples: 3          # Minimum samples needed to fit plane hypothesis
+      
+      # Depth Processing Parameters
+      depth_filter_enabled: true     # Enable depth filtering for noisy depth data
+      depth_median_kernel: 5         # Kernel size for median filtering (odd numbers only)
+      min_valid_depth: 0.1          # Minimum valid depth in meters (10cm)
+      max_valid_depth: 5.0          # Maximum valid depth in meters (5m)
+      
+      # Quality Control Parameters
+      min_plane_fit_quality: 0.3    # Minimum inlier ratio to accept plane fit (0.0-1.0)
+      confidence_threshold: 0.5     # Minimum detection confidence to process
+      
+      # Debug and Visualization Options
+      debug_mode: false             # Enable debug logging and timing info
+      save_debug_images: false      # Save intermediate processing images to /tmp/
+      visualize_plane_fit: false    # Draw plane fitting results on debug images

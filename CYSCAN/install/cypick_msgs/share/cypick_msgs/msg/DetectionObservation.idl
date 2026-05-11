@@ -1,0 +1,24 @@
+// generated from rosidl_adapter/resource/msg.idl.em
+// with input from cypick_msgs/msg/DetectionObservation.msg
+// generated code does not contain a copyright notice
+
+#include "cypick_msgs/msg/Detection.idl"
+#include "sensor_msgs/msg/Image.idl"
+#include "sensor_msgs/msg/PointCloud2.idl"
+#include "std_msgs/msg/Header.idl"
+
+module cypick_msgs {
+  module msg {
+    struct DetectionObservation {
+      std_msgs::msg::Header header;
+
+      sequence<cypick_msgs::msg::Detection> detections;
+
+      sensor_msgs::msg::Image color_image;
+
+      sensor_msgs::msg::PointCloud2 depth_cloud;
+
+      sequence<string> log;
+    };
+  };
+};

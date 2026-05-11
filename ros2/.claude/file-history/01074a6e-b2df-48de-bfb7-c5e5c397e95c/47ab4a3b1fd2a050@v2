@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Export Claude Code session transcripts to wiki markdown."""
+import json, os, re
+from datetime import datetime
+from pathlib import Path
+
+SRC = Path('/home/ros2/.claude/projects/-home-ros2')
+DST = Path('/tmp/autobag.wiki/Claude-Code-Sessions')
+DST.mkdir(parents=True, exist_ok=True)
+
+MAX_TOOL_RESULT_LINES = 40   # truncate noisy tool output
+MAX_TOOL_RESULT_CHARS = 4000
+
+
+def slugify(s: str) -> str:
+    s = re.sub(r'\s+', '-', s.strip())
+    s = re.sub(r'[^a-zA-Z0-9._-]', '', s)
+    return s[:60].strip('-') or 'session'
+
+
+def truncate(s: str, max_lines=MAX_TOOL_RESULT_LINES, max_chars=MAX_TOOL_RESULT_CHARS):
+    if s is None:
+        return ''
+    lines = s.splitlines()
+    trimmed = False
+    if len(lines) > max_lines:
+        lines = lines[:max_lines] + [f'... [{len(s.splitlines()) - max_lines} more lines truncated]']
+        trimmed = True
+    out = '\n'.join(lines)
+    if len(out) > max_chars:
+        out = out[:max_chars] + f'\n... [{len(out) - max_chars} more chars truncated]'
+        trimmed = True
+    return out
+
+
+def render_content_block(block):
+    """Turn one content block from an assistant/user message into markdown."""
+    btype = block.get('type')
+    if btype == 'text':
+        return block.get('text', '')
+    if btype == 'tool_use':
+        name = block.get('name', '?')
+        inp = block.get('input', {})
+        # Compact one-liner for the call, full inputs in a fenced block
+        summary = f'**→ Tool: `{name}`**'
+        if name in ('Read', 'Glob', 'Grep') and 'file_path' in inp:
+            summary += f'  `{inp["file_path"]}`'
+        elif name == 'Bash' and 'command' in inp:
+            cmd = inp['command'].splitlines()[0][:120]
+            summary += f'  `{cmd}`'
+        elif name == 'Edit' and 'file_path' in inp:
+            summary += f'  `{inp["file_path"]}`'
+        elif name == 'Write' and 'file_path' in inp:
+            summary += f'  `{inp["file_path"]}`'
+        body = json.dumps(inp, indent=2)
+        body = truncate(body, max_lines=60, max_chars=3000)
+        return f'{summary}\n\n<details><summary>inputs</summary>\n\n```json\n{body}\n```\n\n</details>'
+    if btype == 'tool_result':
+        content = block.get('content', '')
+        if isinstance(content, list):
+            parts = []
+            for c in content:
+                if isinstance(c, dict) and c.get('type') == 'text':
+                    parts.append(c.get('text', ''))
+                else:
+                    parts.append(str(c))
+            content = '\n'.join(parts)
+        is_error = block.get('is_error', False)
+        label = 'tool result (error)' if is_error else 'tool result'
+        return f'<details><summary>{label}</summary>\n\n```\n{truncate(str(content))}\n```\n\n</details>'
+    if btype == 'thinking':
+        return ''  # skip thinking blocks
+    if btype == 'image':
+        return '*(image)*'
+    return f'*(unknown block type: {btype})*'
+
+
+def render_message(record):
+    role = record.get('type')  # 'user' or 'assistant'
+    msg = record.get('message', {})
+    content = msg.get('content', [])
+    if isinstance(content, str):
+        content = [{'type': 'text', 'text': content}]
+    parts = [render_content_block(b) for b in content]
+    body = '\n\n'.join(p for p in parts if p).strip()
+    if not body:
+        return ''
+    header = '### 🧑 User' if role == 'user' else '### 🤖 Assistant'
+    ts = record.get('timestamp', '')
+    if ts:
+        header += f'  <sub>{ts}</sub>'
+    return f'{header}\n\n{body}'
+
+
+def process_file(path: Path):
+    records = []
+    with path.open() as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except Exception:
+                continue
+
+    # Filter to conversational records
+    msgs = [r for r in records if r.get('type') in ('user', 'assistant')]
+    if not msgs:
+        return None
+
+    # Sort by timestamp if present, else keep file order
+    msgs.sort(key=lambda r: r.get('timestamp', ''))
+
+    # Derive metadata
+    first_ts = msgs[0].get('timestamp', '')
+    last_ts = msgs[-1].get('timestamp', '')
+    date_prefix = first_ts[:10] if first_ts else 'undated'
+    cwd = msgs[0].get('cwd', '')
+    branch = msgs[0].get('gitBranch', '')
+    session_id = path.stem
+
+    # First user text for the title
+    first_user_text = ''
+    for r in msgs:
+        if r.get('type') != 'user':
+            continue
+        c = r.get('message', {}).get('content', [])
+        if isinstance(c, str):
+            first_user_text = c
+            break
+        for b in c:
+            if isinstance(b, dict) and b.get('type') == 'text':
+                first_user_text = b.get('text', '')
+                break
+        if first_user_text:
+            break
+    # Skip system-reminder blobs for the title
+    first_user_text = re.sub(r'<[^>]+>', '', first_user_text)
+    title_excerpt = first_user_text.strip().splitlines()[0][:70] if first_user_text.strip() else '(no user text)'
+
+    # Render
+    lines = [
+        f'# {date_prefix} — {title_excerpt}',
+        '',
+        f'- **Session ID:** `{session_id}`',
+        f'- **Started:** {first_ts}',
+        f'- **Ended:** {last_ts}',
+        f'- **cwd:** `{cwd}`',
+        f'- **branch:** `{branch}`',
+        f'- **Messages:** {len(msgs)}',
+        '',
+        '---',
+        '',
+    ]
+    for r in msgs:
+        rendered = render_message(r)
+        if rendered:
+            lines.append(rendered)
+            lines.append('')
+
+    out = '\n'.join(lines)
+
+    # Filename: date + slug of title + short session id
+    fname = f'{date_prefix}_{slugify(title_excerpt)}_{session_id[:8]}.md'
+    return fname, out, {
+        'date': date_prefix,
+        'title': title_excerpt,
+        'id': session_id,
+        'msgs': len(msgs),
+        'fname': fname,
+    }
+
+
+def main():
+    index = []
+    for p in sorted(SRC.glob('*.jsonl')):
+        result = process_file(p)
+        if result is None:
+            continue
+        fname, body, meta = result
+        (DST / fname).write_text(body)
+        index.append(meta)
+        print(f'wrote {fname}  ({meta["msgs"]} msgs)')
+
+    # Index page
+    index.sort(key=lambda m: m['date'], reverse=True)
+    idx_lines = [
+        '# Claude Code Session Archive',
+        '',
+        'Auto-exported transcripts from `~/.claude/projects/-home-ros2/`. '
+        'Each page is one session; long tool results are collapsed in `<details>` blocks.',
+        '',
+        '| Date | Title | Messages | Session |',
+        '|---|---|---|---|',
+    ]
+    for m in index:
+        link = m['fname'][:-3]  # wiki links drop .md
+        idx_lines.append(
+            f'| {m["date"]} | [{m["title"]}]({link}) | {m["msgs"]} | `{m["id"][:8]}` |'
+        )
+    (DST / 'Index.md').write_text('\n'.join(idx_lines) + '\n')
+    print(f'\nwrote index with {len(index)} sessions')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,57 @@
+2026/04/16-13:48:30.875 5345d Reusing MANIFEST /home/ros2/.config/google-chrome/Default/Extension State/MANIFEST-000001
+2026/04/16-13:48:30.876 5345d Recovering log #23
+2026/04/16-13:48:30.882 5345d Reusing old log /home/ros2/.config/google-chrome/Default/Extension State/000023.log 
+2026/04/17-15:56:56.747 53445 Level-0 table #27: started
+2026/04/17-15:56:56.755 53445 Level-0 table #27: 460099 bytes OK
+2026/04/17-15:56:56.759 53445 Delete type=0 #23
+2026/04/17-15:56:56.759 53445 Compacting 4@0 + 1@1 files
+2026/04/17-15:56:56.773 53445 Generated table #28@0: 4 keys, 902 bytes
+2026/04/17-15:56:56.773 53445 Compacted 4@0 + 1@1 files => 902 bytes
+2026/04/17-15:56:56.775 53445 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/04/17-15:56:56.776 53445 Delete type=2 #20
+2026/04/17-15:56:56.776 53445 Delete type=2 #17
+2026/04/17-15:56:56.776 53445 Delete type=2 #24
+2026/04/17-15:56:56.776 53445 Delete type=2 #22
+2026/04/17-15:56:56.776 53445 Delete type=2 #27
+2026/04/19-10:31:00.283 53447 Level-0 table #30: started
+2026/04/19-10:31:00.297 53447 Level-0 table #30: 464002 bytes OK
+2026/04/19-10:31:00.302 53447 Delete type=0 #26
+2026/04/21-05:29:03.999 53447 Level-0 table #32: started
+2026/04/21-05:29:04.010 53447 Level-0 table #32: 463524 bytes OK
+2026/04/21-05:29:04.015 53447 Delete type=0 #29
+2026/04/23-00:03:07.364 53445 Level-0 table #34: started
+2026/04/23-00:03:07.377 53445 Level-0 table #34: 463405 bytes OK
+2026/04/23-00:03:07.380 53445 Delete type=0 #31
+2026/04/24-18:36:56.977 53445 Level-0 table #36: started
+2026/04/24-18:36:56.988 53445 Level-0 table #36: 463064 bytes OK
+2026/04/24-18:36:56.993 53445 Delete type=0 #33
+2026/04/24-18:36:56.994 53445 Compacting 4@0 + 1@1 files
+2026/04/24-18:36:57.005 53445 Generated table #37@0: 4 keys, 902 bytes
+2026/04/24-18:36:57.005 53445 Compacted 4@0 + 1@1 files => 902 bytes
+2026/04/24-18:36:57.007 53445 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/04/24-18:36:57.008 53445 Delete type=2 #34
+2026/04/24-18:36:57.008 53445 Delete type=2 #30
+2026/04/24-18:36:57.008 53445 Delete type=2 #32
+2026/04/24-18:36:57.008 53445 Delete type=2 #28
+2026/04/24-18:36:57.008 53445 Delete type=2 #36
+2026/04/26-13:12:30.370 53445 Level-0 table #39: started
+2026/04/26-13:12:30.381 53445 Level-0 table #39: 463318 bytes OK
+2026/04/26-13:12:30.385 53445 Delete type=0 #35
+2026/04/29-02:38:35.731 53447 Level-0 table #41: started
+2026/04/29-02:38:35.746 53447 Level-0 table #41: 455691 bytes OK
+2026/04/29-02:38:35.751 53447 Delete type=0 #38
+2026/05/02-11:11:43.007 53445 Level-0 table #43: started
+2026/05/02-11:11:43.019 53445 Level-0 table #43: 448047 bytes OK
+2026/05/02-11:11:43.024 53445 Delete type=0 #40
+2026/05/08-16:24:55.413 53445 Level-0 table #45: started
+2026/05/08-16:24:55.425 53445 Level-0 table #45: 421326 bytes OK
+2026/05/08-16:24:55.430 53445 Delete type=0 #42
+2026/05/08-16:24:55.431 53445 Compacting 4@0 + 1@1 files
+2026/05/08-16:24:55.443 53445 Generated table #46@0: 4 keys, 904 bytes
+2026/05/08-16:24:55.443 53445 Compacted 4@0 + 1@1 files => 904 bytes
+2026/05/08-16:24:55.445 53445 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/05/08-16:24:55.445 53445 Delete type=2 #43
+2026/05/08-16:24:55.445 53445 Delete type=2 #41
+2026/05/08-16:24:55.445 53445 Delete type=2 #45
+2026/05/08-16:24:55.445 53445 Delete type=2 #39
+2026/05/08-16:24:55.445 53445 Delete type=2 #37

@@ -1,0 +1,11 @@
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:msg/Detection.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:msg/GripQuality.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:msg/DetectionObservation.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:msg/RobotServerObservation.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:msg/BestPickObservation.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:srv/DetectedObjects.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:srv/BestPick.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:srv/LineItem.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:srv/MoveRobot.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:srv/PrintAndPick.idl
+/home/ros2/build/cypick_msgs/rosidl_adapter/cypick_msgs:srv/SetZPLData.idl

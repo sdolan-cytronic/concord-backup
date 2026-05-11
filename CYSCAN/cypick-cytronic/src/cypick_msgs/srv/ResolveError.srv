@@ -1,0 +1,13 @@
+# Operator response to a picker ERROR_* state.
+# Picker is blocking on a condition variable; this service unblocks it.
+
+# Must match the picker's currently-pending event_id (published on /picker/state).
+# Stale event_ids → success=false ("event_id mismatch") and no-op.
+string event_id
+
+# "fixed" — picker resumes per-error retry semantics (re-detect / re-pick / re-cycle).
+# "abort" — picker calls WMS close_bin and returns from the in-flight /pick service.
+string action
+---
+bool   success
+string message

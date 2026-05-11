@@ -1,0 +1,42 @@
+from setuptools import find_packages, setup
+
+package_name = 'cypick'
+
+setup(
+    name=package_name,
+    version='0.0.0',
+    packages=find_packages(exclude=['test']),
+    data_files=[
+        ('share/ament_index/resource_index/packages',
+            ['resource/' + package_name]),
+        ('share/' + package_name, ['package.xml']),
+        ('share/' + package_name + '/launch', ['launch/detection_server.launch.py', 'launch/cypick.launch.py']),
+        ('share/' + package_name + '/config', ['config/system_config.yaml']),
+    ],
+    install_requires=['setuptools', 'cypick_msgs', 'transforms3d'],
+    zip_safe=True,
+    maintainer='ros2',
+    maintainer_email='ashleyreddy@gmail.com',
+    description='TODO: Package description',
+    license='TODO: License declaration',
+    # tests_require removed
+    entry_points={
+        'console_scripts': [
+            'detection_server = cypick.detection_server_node:main',
+            'api_node = cypick.api_node:main',
+            'robot_server = cypick.robot_server:main',
+            'system_monitor = cypick.system_monitor:main',
+            'line_item = cypick.line_item:main',
+            'line_item_v2 = cypick.line_item_v2:main',
+            'test_pick = cypick.test_pick:main',
+
+            'best_pick_server = cypick.best_pick_server:main',
+            'camera_extrinsics_calibrator = cypick.camera_extrinsics_calibrator:main',
+            'tag_overlay_node = cypick.tag_overlay_node:main',
+            'resource_monitor = cypick.resource_monitor:main',
+            'image_capture_node = cypick.image_capture_node:main',
+            'pick_recorder = cypick.pick_recorder:main',
+            'picker = cypick.picker:main',
+        ],
+    },
+)

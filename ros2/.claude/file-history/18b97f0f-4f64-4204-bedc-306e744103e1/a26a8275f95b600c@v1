@@ -1,0 +1,136 @@
+#!/bin/bash
+# CyPick background launcher — no gnome-terminal, logs to /tmp
+# Records PIDs for reliable shutdown on re-run.
+source /opt/ros/humble/setup.bash
+source ~/autobag/install/setup.bash
+export ROS_LOCALHOST_ONLY=1
+export ROS_DOMAIN_ID=1
+
+DELAY=2
+PIDFILE=/tmp/cypick_pids.txt
+
+# --- Shut down any previous run ---
+echo "Stopping previous CyPick nodes..."
+
+# 1. Kill tracked PIDs from last run (most reliable)
+if [ -f "$PIDFILE" ]; then
+  while read -r pid; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null
+    fi
+  done < "$PIDFILE"
+  sleep 2
+  # Force kill survivors
+  while read -r pid; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null
+    fi
+  done < "$PIDFILE"
+  rm -f "$PIDFILE"
+fi
+
+# 2. Also kill by pattern as fallback (catches child processes)
+for pattern in \
+  'ros2 run cypick' 'ros2 launch cypick' 'ros2 launch realsense2_camera' \
+  'ros2 run tf2_ros' 'static_transform_publisher' 'ros2 run opta_bridge' \
+  'ros2 launch rosbridge' 'rosbridge_websocket' 'rosapi' \
+  'realsense2_camera_node' 'detection_server_node' 'web/server.py' \
+  'bin_present_node' 'system_monitor' 'robot_server' 'best_pick_server' \
+  'api_node' 'line_item' 'resource_monitor'; do
+  pkill -f "$pattern" 2>/dev/null
+done
+sleep 1
+for pattern in \
+  'ros2 run cypick' 'ros2 launch cypick' 'realsense2_camera_node' \
+  'detection_server_node' 'rosbridge_websocket' 'rosapi' \
+  'static_transform_publisher' 'bin_present_node' 'web/server.py' \
+  'system_monitor' 'robot_server' 'best_pick_server' \
+  'api_node' 'line_item' 'resource_monitor'; do
+  pkill -9 -f "$pattern" 2>/dev/null
+done
+
+# 3. Free ports
+fuser -k 8080/tcp 2>/dev/null
+fuser -k 5000/tcp 2>/dev/null
+fuser -k 9090/tcp 2>/dev/null
+
+# 4. Clean lock files
+rm -f /tmp/cypick_*.lock
+
+sleep 2
+echo "  Previous nodes stopped."
+
+# --- Start all nodes, recording PIDs ---
+echo "Starting CyPick system (background)..."
+PIDS=()
+
+# Set tool IO to PNP and 24V
+python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect(('192.168.203.105', 30002))
+s.send(b'def set_pnp():\n  set_tool_voltage(24)\n  set_tool_digital_output_mode(0, 1)\n  set_tool_digital_output_mode(1, 1)\nend\n')
+s.close()
+print('  Tool IO set to PNP 24V')
+" 2>/dev/null || echo "  Warning: Could not set tool IO"
+sleep 1
+
+ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true > /tmp/realsense.log 2>&1 &
+PIDS+=($!); echo "  RealSense PID: $!"
+sleep $DELAY
+
+ros2 run tf2_ros static_transform_publisher \
+  --x -0.032 --y -0.5451 --z 1.0021 \
+  --yaw -1.57259 --pitch 1.56941 --roll 3.14041 \
+  --frame-id base_link --child-frame-id camera_link > /tmp/static_tf.log 2>&1 &
+PIDS+=($!); echo "  Static TF PID: $!"
+sleep $DELAY
+
+ros2 run opta_bridge bin_present_node > /tmp/bin_present.log 2>&1 &
+PIDS+=($!); echo "  Bin Present PID: $!"
+sleep $DELAY
+
+ros2 launch rosbridge_server rosbridge_websocket_launch.xml > /tmp/rosbridge.log 2>&1 &
+PIDS+=($!); echo "  Rosbridge PID: $!"
+sleep $DELAY
+
+ros2 launch cypick detection_server.launch.py > /tmp/detection_server.log 2>&1 &
+PIDS+=($!); echo "  Detection PID: $!"
+echo "  Waiting 15s for detection server to initialize..."
+sleep 15
+
+ros2 run cypick system_monitor > /tmp/system_monitor.log 2>&1 &
+PIDS+=($!); echo "  System Monitor PID: $!"
+sleep $DELAY
+
+ros2 run cypick robot_server > /tmp/robot_server.log 2>&1 &
+PIDS+=($!); echo "  Robot Server PID: $!"
+sleep $DELAY
+
+ros2 run cypick best_pick_server > /tmp/best_pick_server.log 2>&1 &
+PIDS+=($!); echo "  Best Pick PID: $!"
+sleep $DELAY
+
+ros2 run cypick api_node > /tmp/api_node.log 2>&1 &
+PIDS+=($!); echo "  API Node PID: $!"
+sleep $DELAY
+
+ros2 run cypick line_item > /tmp/line_item.log 2>&1 &
+PIDS+=($!); echo "  Line Item PID: $!"
+sleep $DELAY
+
+ros2 run cypick resource_monitor > /tmp/resource_monitor.log 2>&1 &
+PIDS+=($!); echo "  Resource Monitor PID: $!"
+sleep $DELAY
+
+cd ~/autobag/web
+python3 server.py > /tmp/web_server.log 2>&1 &
+PIDS+=($!); echo "  Web Server PID: $!"
+
+# Save all PIDs for next shutdown
+printf '%s\n' "${PIDS[@]}" > "$PIDFILE"
+echo ""
+echo "All nodes launched (${#PIDS[@]} processes). Dashboard: http://localhost:8080"
+echo "PIDs saved to $PIDFILE"
+echo "Logs in /tmp/*.log"

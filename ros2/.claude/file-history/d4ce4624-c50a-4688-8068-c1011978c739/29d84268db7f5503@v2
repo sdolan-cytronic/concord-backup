@@ -1,0 +1,117 @@
+# Autobag session notes — 2026-04-07
+
+## What we accomplished
+
+### 1. Camera ArUco calibration is now correct
+- **Bug found:** `camera_extrinsics_calibrator.py` had `MARKER_SIZE_M = 0.05` (50 mm)
+  but the actual physical marker is **33.5 mm** edge-to-edge of the black square.
+- **Fix:** changed line 36 to `MARKER_SIZE_M = 0.0335` in
+  `src/cypick/cypick/camera_extrinsics_calibrator.py`. Already built with
+  `colcon build --packages-select cypick`.
+- **Verified** by driving the robot to 4 corners of a 10×10 cm square and
+  calling `/calibrate_camera_extrinsics` at each. Before the fix, the
+  computed camera position differed by ~55 mm in X and ~55 mm in Y between
+  the 4 poses (calibration was wildly pose-dependent). After the fix, spread
+  is 5–7 mm — normal noise.
+- **Saved transform** in `src/cypick/config/system_config.yaml`:
+  ```
+  camera_transform:
+    x: 0.0178   y: -0.6274   z: 1.0423
+    yaw: -1.57259   pitch: 1.56941   roll: 3.14041
+  ```
+  (4-pose mean was `(0.0202, -0.6288, 1.0418)` — within a few mm.)
+- The script `/tmp/calib_square.py` drives the 4-corner sweep automatically
+  if you ever want to re-validate.
+
+### 2. Dashboard 3D Viewer panel reorganised (web/dashboard.html)
+- Removed the "Transform" tab button.
+- The Transform panel DOM is reparented at DOMContentLoaded into the 3D
+  Viewer tab: camera image canvas + 3D scene side-by-side at the top, all
+  controls/cards stacked below.
+- Added cyan ArUco-marker reticle overlay (drawn at the actual detected
+  marker pixels — no TF involved). Backed by a new server endpoint
+  `GET /api/ros/aruco_marker` that runs OpenCV detection on the cached
+  camera image.
+- Moved the **Jog (Relative Move)** card from the Dashboard tab into the
+  3D Viewer sidebar.
+- Hidden in the sidebar: Joints (deg), Joint Speeds (deg/s), Computed
+  Quaternion.
+
+### 3. server.py — graceful node shutdown (Fix #1)
+- `stop_node` now sends SIGINT first (8 s grace), then SIGTERM (3 s), then
+  SIGKILL. SIGINT is the path rclpy's signal handler is registered for, so
+  nodes deregister cleanly from DDS instead of leaving ghost endpoints.
+- Combined with the existing `os.setsid` at start time, this fixes the
+  publisher_count=0 / discovery rot we saw all afternoon.
+
+### 4. server.py — QoS bug fix
+- The bridge node's `qos_best` was BEST_EFFORT, but realsense2 (and other
+  publishers) default to RELIABLE. QoS mismatch is silent — subscriptions
+  exist, but no messages flow. Changed to RELIABLE.
+
+## The ROS_DOMAIN_ID story (root cause of today's chaos)
+
+- The whole running system is on `ROS_DOMAIN_ID=1` (visible in the daemon
+  cmdline: `--ros-domain-id 1`).
+- The user's bashrc sets it for **interactive** shells only.
+- All my "fix" scripts ran via `bash -c '...' & disown` — non-interactive
+  subshells, no bashrc, so they landed on the default `ROS_DOMAIN_ID=0`.
+  My restarted nodes (realsense, system_monitor, calibrator, dashboard
+  server) ended up on a completely separate DDS bus, invisible to the rest
+  of the system. Every "publisher_count=0", every "service not available",
+  every "no joint_states received yet" was a domain mismatch.
+- The "open a terminal per node" workflow always worked because every
+  interactive terminal sourced bashrc.
+
+### Permanent fixes applied this session
+1. **server.py:59** — `ROS_SETUP` already exports `ROS_DOMAIN_ID=1` and
+   `ROS_LOCALHOST_ONLY=1`, so any node started from the dashboard's Nodes
+   tab inherits the right env. (No change needed; verified.)
+2. **`web/start_server.sh`** — new wrapper script that exports the env
+   before sourcing ROS and exec'ing `python3 -u server.py`. **Use this
+   instead of `python3 server.py` to launch the dashboard.**
+3. **`~/.profile`** — appended `export ROS_DOMAIN_ID=1` + `export
+   ROS_LOCALHOST_ONLY=1` so any login shell (including non-interactive
+   ones spawned by systemd, scp, etc.) gets the right values.
+
+## Things still to verify after reboot
+1. `ros2 node list` shows the full system: api_state_listener, best_pick_server,
+   detection_server, exercise_node, opta_bin_present_node, resource_monitor,
+   robot_server_node, rosbridge_websocket, system_monitor, camera, etc.
+2. Dashboard at `http://10.64.7.39:8080` shows live camera image in the
+   3D Viewer tab + cyan ArUco reticle on the marker.
+3. Click **ArUco Calibrate** with marker visible → returns sane x/y/z within
+   a few mm of the saved values `(0.0178, -0.6274, 1.0423)`.
+4. Robot jog buttons in the 3D Viewer panel work (`/robot_jog_relative`).
+
+## Things deliberately NOT changed (per user)
+- The dashboard server's per-call temporary-node service-discovery design
+  (server.py:543 `_call_service_threadsafe`). Identified as Fix #3 in our
+  list but user only wanted Fix #1. The pattern of creating + destroying
+  rclpy nodes for every service call is fragile. If service calls from the
+  dashboard start failing again, this is the next thing to look at.
+- The marker offset `_MARKER_OFFSET_XYZ = (0,0,0)` in the calibrator. With
+  the marker-size fix the residual error is small enough (~5 mm) that this
+  isn't worth chasing. If you need sub-mm calibration, measure the offset
+  from wrist_2_link rotation axis to the marker face and patch line 192.
+
+## Useful commands
+
+```bash
+# Start dashboard the right way (post-fix)
+/home/ros2/autobag/web/start_server.sh
+
+# Re-run the 4-corner calibration test
+python3 /tmp/calib_square.py
+
+# Check what bus things are on
+echo $ROS_DOMAIN_ID
+ros2 node list
+ros2 topic info /joint_states --verbose | grep -E "Reliability|Node name"
+
+# Reset Fast-DDS shared memory (only if you've killed all ROS nodes first)
+pgrep -f ros2 ; pgrep -f cypick ; pgrep -f realsense    # verify nothing left
+ros2 daemon stop
+rm -f /dev/shm/fastrtps_*
+ros2 daemon start
+```

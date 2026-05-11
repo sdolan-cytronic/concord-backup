@@ -1,0 +1,14 @@
+[console_scripts]
+api_node = cypick.api_node:main
+best_pick_server = cypick.best_pick_server:main
+bt_orchestrator_node = cypick.bt_orchestrator_node:main
+camera_extrinsics_calibrator = cypick.camera_extrinsics_calibrator:main
+detection_server = cypick.detection_server_node:main
+light_button_plc_controller = cypick.light_button_plc_controller:main
+line_item = cypick.line_item:main
+resource_monitor = cypick.resource_monitor:main
+robot_server = cypick.robot_server:main
+system_monitor = cypick.system_monitor:main
+tag_overlay_node = cypick.tag_overlay_node:main
+test_pick = cypick.test_pick:main
+

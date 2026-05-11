@@ -1,0 +1,6 @@
+# Request
+string zpl_data
+---
+# Response
+bool success
+string message

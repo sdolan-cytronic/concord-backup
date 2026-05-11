@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Drive the robot to the 4 corners of a 10x10 cm square (with the diagonal
+being the two poses you've already used) and call /calibrate_camera_extrinsics
+at each one. Prints all 4 calibration results plus the spread.
+
+Square corners (Z and orientation kept at current values):
+    P1 (0.00, 0.60)   <- diagonal
+    P2 (0.10, 0.70)   <- diagonal
+    P3 (0.10, 0.60)
+    P4 (0.00, 0.70)
+"""
+import time
+import re
+import subprocess
+from rtde_control import RTDEControlInterface
+from rtde_receive import RTDEReceiveInterface
+
+ROBOT_IP = '192.168.203.105'
+VEL = 0.10
+ACC = 0.4
+SETTLE_S = 1.0   # let camera image refresh after motion stops
+
+CORNERS_XY = [
+    (0.00, 0.60),
+    (0.10, 0.70),
+    (0.10, 0.60),
+    (0.00, 0.70),
+]
+
+def call_aruco_calibrate():
+    """Call /calibrate_camera_extrinsics directly via ros2 service call CLI."""
+    out = subprocess.run(
+        ['bash', '-c',
+         'source /opt/ros/humble/setup.bash && '
+         'ros2 service call /calibrate_camera_extrinsics std_srvs/srv/Trigger'],
+        capture_output=True, text=True, timeout=15)
+    text = out.stdout + out.stderr
+    success = 'success=True' in text
+    m = re.search(r"message='([^']*)'", text)
+    msg = m.group(1) if m else text
+    return {'success': success, 'message': msg}
+
+def parse_xyz(msg):
+    m = re.search(r'x=(-?\d+\.\d+)\s+y=(-?\d+\.\d+)\s+z=(-?\d+\.\d+)', msg)
+    if not m:
+        return None
+    return tuple(float(g) for g in m.groups())
+
+def main():
+    print(f'Connecting to robot at {ROBOT_IP} ...')
+    r = RTDEReceiveInterface(ROBOT_IP)
+    c = RTDEControlInterface(ROBOT_IP)
+
+    cur = r.getActualTCPPose()
+    z, rx, ry, rz = cur[2], cur[3], cur[4], cur[5]
+    print(f'Current TCP: x={cur[0]:.4f} y={cur[1]:.4f} z={z:.4f}  '
+          f'rx={rx:.4f} ry={ry:.4f} rz={rz:.4f}')
+    print(f'Holding Z={z:.4f} and orientation constant for all corners.')
+
+    results = []
+    for i, (x, y) in enumerate(CORNERS_XY, 1):
+        target = [x, y, z, rx, ry, rz]
+        print(f'\n--- Corner {i}/4: target=({x:.3f}, {y:.3f}, {z:.3f}) ---')
+        ok = c.moveL(target, VEL, ACC)
+        if not ok:
+            print('  moveL FAILED, aborting')
+            break
+        actual = r.getActualTCPPose()
+        print(f'  reached TCP=({actual[0]:.4f}, {actual[1]:.4f}, {actual[2]:.4f})')
+        time.sleep(SETTLE_S)
+        try:
+            resp = call_aruco_calibrate()
+        except Exception as e:
+            print(f'  calibrate call failed: {e}')
+            results.append((x, y, None))
+            continue
+        if not resp.get('success'):
+            print(f'  calibrate FAILED: {resp.get("message")}')
+            results.append((x, y, None))
+            continue
+        xyz = parse_xyz(resp.get('message', ''))
+        print(f'  calibration: x={xyz[0]:.4f} y={xyz[1]:.4f} z={xyz[2]:.4f}')
+        results.append((x, y, xyz))
+
+    c.stopScript()
+
+    # Summary
+    print('\n=========== RESULTS ===========')
+    print(f"{'TCP':<22} {'camera_x':<10} {'camera_y':<10} {'camera_z':<10}")
+    valid = []
+    for x, y, xyz in results:
+        if xyz is None:
+            print(f'({x:.3f},{y:.3f},__,__)         FAILED')
+        else:
+            valid.append(xyz)
+            print(f'({x:.3f},{y:.3f})            {xyz[0]:>9.4f} {xyz[1]:>9.4f} {xyz[2]:>9.4f}')
+
+    if len(valid) >= 2:
+        xs = [v[0] for v in valid]
+        ys = [v[1] for v in valid]
+        zs = [v[2] for v in valid]
+        mean = (sum(xs)/len(xs), sum(ys)/len(ys), sum(zs)/len(zs))
+        spread = (max(xs)-min(xs), max(ys)-min(ys), max(zs)-min(zs))
+        print(f'\nmean   = ({mean[0]:.4f}, {mean[1]:.4f}, {mean[2]:.4f})')
+        print(f'spread = ({spread[0]*1000:.1f} mm, {spread[1]*1000:.1f} mm, {spread[2]*1000:.1f} mm)')
+        print('(spread = max - min across the 4 poses; ideally < 5 mm)')
+
+if __name__ == '__main__':
+    main()

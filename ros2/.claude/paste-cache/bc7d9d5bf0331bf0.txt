@@ -1,0 +1,37 @@
+Yes. The new picker node would:                                                                                         
+                                                                                                                          
+  1. Run as a ROS2 node (always running, like line_item)                                                                  
+  2. Expose a /pick service that accepts quantity (and optionally sku, dimensions, etc.)                                  
+  3. api_node calls it the same way it calls /line_item today — so WMS flow stays the same                                
+  4. Also callable from command line via ros2 service call                                                                
+                                                                                                                          
+  For standalone use without WMS:                                                                                         
+                                                                                                                          
+  ros2 service call /pick cypick_msgs/srv/LineItem "{sku: 'test', quantity: 5}"                                           
+                                                                                                                          
+  The node receives the call, picks 5 items, handles errors via the operator page, and returns success/fail when done. No
+  bin_present dependency unless you want it.                                                                              
+                                                                                                                          
+  That way it's one node, one service, works both ways — WMS through api_node, or direct from terminal.                   
+                                                                                                                          
+❯ how is bin present dependancy determined?                                                                               
+                                                                                                                          
+● Bash(source /home/ros2/autobag/install/setup.bash && ros2 topic echo /bin_present --once 2>/dev/null)                   
+  ⎿  data: true         
+  
+  
+  
+  It's a physical proximity sensor on the Arduino Opta PLC. The Opta reads the sensor, sends 0 or 1 over serial           
+  (/dev/arduino_opta at 115200 baud), and the bin_present_node publishes it as a Bool on /bin_present at 10Hz.            
+                                                                                                                          
+  So bin_present is just a hardware sensor — it's always publishing whether you use it or not. The question for the new   
+  picker node is simply: do you subscribe to it and gate your pick cycle on it, or ignore it?                             
+                                                                                                                          
+  A parameter would be the cleanest way:                                                                                  
+                                                                                                                          
+  picker:                                                                                                                 
+    require_bin_present: true   # wait for bin before picking
+
+  - true (WMS/production mode): node waits for /bin_present == true before starting each pick cycle, and stops if bin
+  leaves mid-order
+  - false (standalone/command line mode): ignores the sensor, just picks immediately

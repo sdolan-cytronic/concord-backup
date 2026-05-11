@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""
+One-shot camera extrinsics calibrator using ArUco marker on UR10e wrist 2.
+
+Detects an ArUco marker (DICT_4X4_50, ID 0, 60 mm) mounted flush/centred on
+the back of the UR10e wrist-2 housing.  When the /calibrate_camera_extrinsics
+Trigger service is called it:
+
+  1. Grabs the latest colour image, camera intrinsics, and joint states.
+  2. Detects the ArUco marker and estimates its pose in the camera optical frame.
+  3. Computes base_link → wrist_2_link via forward kinematics (joints 0-4).
+  4. Solves  base_link → camera_link  and publishes it as a static TF.
+  5. Persists the transform to system_config.yaml via the dashboard server API.
+"""
+
+import math
+import json
+import urllib.request
+import numpy as np
+import cv2
+
+import rclpy
+from rclpy.node import Node
+from std_srvs.srv import Trigger
+from sensor_msgs.msg import Image, CameraInfo, JointState
+from geometry_msgs.msg import TransformStamped
+import tf2_ros
+from cv_bridge import CvBridge
+
+
+# ---------------------------------------------------------------------------
+# ArUco configuration
+# ---------------------------------------------------------------------------
+ARUCO_DICT_TYPE = cv2.aruco.DICT_4X4_50
+MARKER_ID = 0
+MARKER_SIZE_M = 0.05   # 50 mm — fits on 75 mm disk with white border
+
+# ---------------------------------------------------------------------------
+# UR10e kinematic chain  base_link → wrist_2_link
+#
+# Extracted from the project URDF (web/ur10e.urdf).
+# Each entry is (xyz, rpy) of the URDF joint <origin>, all joints revolute
+# around local Z.  The fixed Rz(π) between base_link and base_link_inertia
+# is handled separately in fk_base_to_wrist2().
+# ---------------------------------------------------------------------------
+_CHAIN = [
+    # base_link_inertia → shoulder_link  (shoulder_pan_joint)
+    ((0.0, 0.0, 0.1807),    (0.0, 0.0, 0.0)),
+    # shoulder_link → upper_arm_link     (shoulder_lift_joint)
+    ((0.0, 0.0, 0.0),       (math.pi / 2, 0.0, 0.0)),
+    # upper_arm_link → forearm_link      (elbow_joint)
+    ((-0.6127, 0.0, 0.0),   (0.0, 0.0, 0.0)),
+    # forearm_link → wrist_1_link        (wrist_1_joint)
+    ((-0.57155, 0.0, 0.17415), (0.0, 0.0, 0.0)),
+    # wrist_1_link → wrist_2_link        (wrist_2_joint)
+    ((0.0, -0.11985, 0.0),  (math.pi / 2, 0.0, 0.0)),
+]
+
+_JOINT_NAMES = [
+    'shoulder_pan_joint',
+    'shoulder_lift_joint',
+    'elbow_joint',
+    'wrist_1_joint',
+    'wrist_2_joint',
+]
+
+# ---------------------------------------------------------------------------
+# Marker offset:  wrist_2_link → marker_frame
+#
+# On the UR10e, wrist_2_link +Y points toward the tool.  The marker is on
+# the *back* face, so its outward normal (ArUco Z) aligns with wrist_2_link
+# −Y.  Rx(−π/2) achieves that mapping:
+#   marker_Z  →  wrist2 −Y   (normal pointing away from tool)
+#   marker_X  →  wrist2  X
+#   marker_Y  →  wrist2 −Z
+# ---------------------------------------------------------------------------
+_MARKER_OFFSET_XYZ = (0.0, 0.0, 0.0)
+_MARKER_OFFSET_RPY = (-math.pi / 2, 0.0, 0.0)
+
+# ---------------------------------------------------------------------------
+# camera_link → camera_color_optical_frame  (RealSense convention)
+#   optical: Z-forward, X-right, Y-down
+#   camera_link: X-forward, Y-left, Z-up
+# ---------------------------------------------------------------------------
+_OPTICAL_R = np.array([
+    [ 0,  0,  1],
+    [-1,  0,  0],
+    [ 0, -1,  0],
+], dtype=np.float64)
+
+
+# ===================================================================== math
+def _rpy_to_R(roll, pitch, yaw):
+    """RPY (intrinsic XYZ / fixed ZYX) → 3×3 rotation matrix."""
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array([
+        [cy * cp,  cy * sp * sr - sy * cr,  cy * sp * cr + sy * sr],
+        [sy * cp,  sy * sp * sr + cy * cr,  sy * sp * cr - cy * sr],
+        [-sp,      cp * sr,                 cp * cr],
+    ])
+
+
+def _R_to_rpy(R):
+    """3×3 rotation matrix → (roll, pitch, yaw)."""
+    sp = -R[2, 0]
+    sp = max(-1.0, min(1.0, sp))
+    pitch = math.asin(sp)
+    if abs(math.cos(pitch)) > 1e-6:
+        roll = math.atan2(R[2, 1], R[2, 2])
+        yaw  = math.atan2(R[1, 0], R[0, 0])
+    else:
+        roll = math.atan2(-R[1, 2], R[1, 1])
+        yaw  = 0.0
+    return roll, pitch, yaw
+
+
+def _make_T(xyz, rpy):
+    T = np.eye(4)
+    T[:3, :3] = _rpy_to_R(*rpy)
+    T[:3, 3] = xyz
+    return T
+
+
+def _Rz(angle):
+    c, s = math.cos(angle), math.sin(angle)
+    T = np.eye(4)
+    T[0, 0] = c;  T[0, 1] = -s
+    T[1, 0] = s;  T[1, 1] = c
+    return T
+
+
+def fk_base_to_wrist2(joint_angles):
+    """Forward kinematics: base_link → wrist_2_link.
+
+    *joint_angles*: dict  joint_name → radians
+    """
+    # base_link → base_link_inertia  (fixed Rz(π))
+    T = _Rz(math.pi)
+    for (xyz, rpy), name in zip(_CHAIN, _JOINT_NAMES):
+        T = T @ _make_T(xyz, rpy) @ _Rz(joint_angles[name])
+    return T
+
+
+def detect_marker(image, camera_matrix, dist_coeffs):
+    """Detect MARKER_ID and return (rvec, tvec) or (None, None)."""
+    dictionary = cv2.aruco.getPredefinedDictionary(ARUCO_DICT_TYPE)
+    params = cv2.aruco.DetectorParameters()
+    detector = cv2.aruco.ArucoDetector(dictionary, params)
+
+    corners, ids, _ = detector.detectMarkers(image)
+    if ids is None or MARKER_ID not in ids.flatten():
+        return None, None
+
+    idx = int(np.where(ids.flatten() == MARKER_ID)[0][0])
+    half = MARKER_SIZE_M / 2.0
+    obj_pts = np.array([
+        [-half,  half, 0],
+        [ half,  half, 0],
+        [ half, -half, 0],
+        [-half, -half, 0],
+    ], dtype=np.float64)
+
+    ok, rvec, tvec = cv2.solvePnP(
+        obj_pts,
+        corners[idx].reshape(-1, 2),
+        camera_matrix,
+        dist_coeffs,
+    )
+    return (rvec, tvec) if ok else (None, None)
+
+
+def compute_camera_transform(T_base_wrist2, rvec, tvec):
+    """Solve base_link → camera_link.
+
+    Returns 4×4 homogeneous matrix.
+    """
+    # wrist_2_link → marker
+    T_w2_marker = _make_T(_MARKER_OFFSET_XYZ, _MARKER_OFFSET_RPY)
+
+    # base_link → marker
+    T_base_marker = T_base_wrist2 @ T_w2_marker
+
+    # camera_color_optical_frame → marker  (from ArUco)
+    R_om, _ = cv2.Rodrigues(rvec)
+    T_optical_marker = np.eye(4)
+    T_optical_marker[:3, :3] = R_om
+    T_optical_marker[:3, 3] = tvec.flatten()
+
+    # camera_link → camera_color_optical_frame
+    T_cl_optical = np.eye(4)
+    T_cl_optical[:3, :3] = _OPTICAL_R
+
+    # camera_link → marker
+    T_cl_marker = T_cl_optical @ T_optical_marker
+
+    # base_link → camera_link
+    return T_base_marker @ np.linalg.inv(T_cl_marker)
+
+
+# =================================================================== node
+class CameraExtrinsicsCalibrator(Node):
+
+    def __init__(self):
+        super().__init__('camera_extrinsics_calibrator')
+
+        self._bridge = CvBridge()
+        self._latest_image = None
+        self._latest_info = None
+        self._latest_joints = None
+
+        self.create_subscription(
+            Image, '/camera/camera/color/image_raw', self._on_image, 1)
+        self.create_subscription(
+            CameraInfo, '/camera/camera/color/camera_info', self._on_info, 1)
+        self.create_subscription(
+            JointState, '/joint_states', self._on_joints, 1)
+
+        self._static_broadcaster = tf2_ros.StaticTransformBroadcaster(self)
+
+        self.create_service(
+            Trigger, '/calibrate_camera_extrinsics', self._calibrate)
+
+        self.declare_parameter('dashboard_url', 'http://localhost:8080')
+
+        self.get_logger().info(
+            f'Camera extrinsics calibrator ready  '
+            f'(ArUco DICT_4X4_50  ID {MARKER_ID}  size {MARKER_SIZE_M*1000:.0f} mm)')
+
+    # ---- subscribers ---------------------------------------------------
+    def _on_image(self, msg):
+        self._latest_image = msg
+
+    def _on_info(self, msg):
+        self._latest_info = msg
+
+    def _on_joints(self, msg):
+        self._latest_joints = msg
+
+    # ---- service -------------------------------------------------------
+    def _calibrate(self, _req, resp):
+        resp.success = False
+
+        # 1. Check data
+        if self._latest_image is None:
+            resp.message = 'No camera image received yet'
+            return resp
+        if self._latest_info is None:
+            resp.message = 'No camera_info received yet'
+            return resp
+        if self._latest_joints is None:
+            resp.message = 'No joint_states received yet'
+            return resp
+
+        # 2. Parse inputs
+        try:
+            image = self._bridge.imgmsg_to_cv2(self._latest_image, 'bgr8')
+        except Exception as e:
+            resp.message = f'Image conversion failed: {e}'
+            return resp
+
+        K = np.array(self._latest_info.k).reshape(3, 3)
+        D = np.array(self._latest_info.d)
+
+        joint_map = dict(zip(
+            self._latest_joints.name, self._latest_joints.position))
+        missing = [n for n in _JOINT_NAMES if n not in joint_map]
+        if missing:
+            resp.message = f'Missing joints in /joint_states: {missing}'
+            return resp
+
+        # 3. Detect marker
+        rvec, tvec = detect_marker(image, K, D)
+        if rvec is None:
+            resp.message = (
+                f'ArUco marker ID {MARKER_ID} not detected. '
+                'Ensure the marker is visible to the camera.')
+            return resp
+
+        self.get_logger().info(
+            f'Marker detected  tvec={tvec.flatten().round(4).tolist()}')
+
+        # 4. FK
+        T_base_w2 = fk_base_to_wrist2(joint_map)
+
+        # 5. Solve
+        T_base_cam = compute_camera_transform(T_base_w2, rvec, tvec)
+        xyz = T_base_cam[:3, 3].tolist()
+        roll, pitch, yaw = _R_to_rpy(T_base_cam[:3, :3])
+
+        self.get_logger().info(
+            f'Calibrated transform: xyz=({xyz[0]:.4f}, {xyz[1]:.4f}, {xyz[2]:.4f})  '
+            f'rpy=({roll:.5f}, {pitch:.5f}, {yaw:.5f})')
+
+        # 6. Publish static TF
+        ts = TransformStamped()
+        ts.header.stamp = self.get_clock().now().to_msg()
+        ts.header.frame_id = 'base_link'
+        ts.child_frame_id = 'camera_link'
+        # quaternion from rotation matrix
+        q = self._mat_to_quat(T_base_cam[:3, :3])
+        ts.transform.translation.x = xyz[0]
+        ts.transform.translation.y = xyz[1]
+        ts.transform.translation.z = xyz[2]
+        ts.transform.rotation.x = q[0]
+        ts.transform.rotation.y = q[1]
+        ts.transform.rotation.z = q[2]
+        ts.transform.rotation.w = q[3]
+        self._static_broadcaster.sendTransform(ts)
+
+        # 7. Persist via dashboard server
+        saved = self._save_transform(xyz, roll, pitch, yaw)
+
+        resp.success = True
+        resp.message = (
+            f'x={xyz[0]:.4f} y={xyz[1]:.4f} z={xyz[2]:.4f}  '
+            f'roll={roll:.5f} pitch={pitch:.5f} yaw={yaw:.5f}'
+            f'{" (saved)" if saved else " (publish only — save failed)"}')
+        return resp
+
+    # ---- helpers -------------------------------------------------------
+    @staticmethod
+    def _mat_to_quat(R):
+        """Rotation matrix → (qx, qy, qz, qw)."""
+        tr = R[0, 0] + R[1, 1] + R[2, 2]
+        if tr > 0:
+            s = 2.0 * math.sqrt(tr + 1.0)
+            w = 0.25 * s
+            x = (R[2, 1] - R[1, 2]) / s
+            y = (R[0, 2] - R[2, 0]) / s
+            z = (R[1, 0] - R[0, 1]) / s
+        elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+            s = 2.0 * math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2])
+            w = (R[2, 1] - R[1, 2]) / s
+            x = 0.25 * s
+            y = (R[0, 1] + R[1, 0]) / s
+            z = (R[0, 2] + R[2, 0]) / s
+        elif R[1, 1] > R[2, 2]:
+            s = 2.0 * math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2])
+            w = (R[0, 2] - R[2, 0]) / s
+            x = (R[0, 1] + R[1, 0]) / s
+            y = 0.25 * s
+            z = (R[1, 2] + R[2, 1]) / s
+        else:
+            s = 2.0 * math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1])
+            w = (R[1, 0] - R[0, 1]) / s
+            x = (R[0, 2] + R[2, 0]) / s
+            y = (R[1, 2] + R[2, 1]) / s
+            z = 0.25 * s
+        return (x, y, z, w)
+
+    def _save_transform(self, xyz, roll, pitch, yaw):
+        """PUT the transform to the dashboard server to persist it."""
+        url = self.get_parameter('dashboard_url').value + '/api/transform'
+        payload = json.dumps({
+            'frame_id': 'base_link',
+            'child_frame_id': 'camera_link',
+            'x': xyz[0], 'y': xyz[1], 'z': xyz[2],
+            'roll': roll, 'pitch': pitch, 'yaw': yaw,
+        }).encode()
+        req = urllib.request.Request(
+            url, data=payload, method='PUT',
+            headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = json.loads(r.read())
+                if body.get('success'):
+                    self.get_logger().info('Transform saved to system_config.yaml')
+                    return True
+                self.get_logger().warn(f'Save response: {body}')
+        except Exception as e:
+            self.get_logger().warn(f'Could not save transform: {e}')
+        return False
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = CameraExtrinsicsCalibrator()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

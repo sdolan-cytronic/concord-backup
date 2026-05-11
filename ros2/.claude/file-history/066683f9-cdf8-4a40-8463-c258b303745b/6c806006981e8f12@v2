@@ -1,0 +1,22 @@
+flowchart LR
+  WMS[WMS] -- HTTP POST /api/line_item --> API[api_node Flask :5000]
+  OPER[Operator browser] -- HTTP --> API
+
+  API -- /pick LineItem srv --> PICK[picker state machine]
+  PICK -- /get_best_pick BestPick --> BPS[best_pick_server]
+  BPS -- /get_detections DetectedObjects --> DET[detection_server]
+
+  PICK -- /robot_arm_move_* MoveRobot/Trigger --> RS[robot_server]
+  RS -- "TCP 30002 URScript" --> UR[(UR10e)]
+  SM[system_monitor] -- RTDE --> UR
+
+  CAM[(RealSense D435)] --> RSCAM[realsense2_camera]
+  RSCAM -- /camera/* --> DET
+
+  OPTA[(Arduino Opta)] -- serial --> BIN[bin_present_node]
+  BIN -- /bin_present --> PICK
+
+  classDef ext fill:#fffde7,stroke:#c89b00,color:#444
+  classDef hw  fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
+  class WMS,OPER ext
+  class UR,CAM,OPTA hw

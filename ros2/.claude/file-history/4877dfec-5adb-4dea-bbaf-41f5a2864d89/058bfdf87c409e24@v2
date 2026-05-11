@@ -1,0 +1,11 @@
+---
+name: start_background.sh pkill patterns must match direct binaries
+description: When adding or removing cypick nodes from start_background.sh, update pkill patterns to match the installed binary name, not just `ros2 run ...`
+type: feedback
+originSessionId: 4877dfec-5adb-4dea-bbaf-41f5a2864d89
+---
+`start_background.sh`'s shutdown phase uses `pkill -f <pattern>` against each process's full command line. Once a ros2 executable is launched, its argv becomes `/usr/bin/python3 /home/ros2/autobag/install/cypick/lib/cypick/<executable>` — the `ros2 run cypick` wrapper is gone from argv. So patterns like `'ros2 run cypick'` do NOT catch running cypick nodes; only patterns matching the executable name (e.g. `'camera_extrinsics_calibrator'`, `'picker'`, `'system_monitor'`) do.
+
+**Why:** 2026-04-20 we removed `camera_extrinsics_calibrator` from the launch section but two instances from Apr 15/16 were still alive — they'd survived every prior re-run of the script because no pattern matched. Calibrator was added to both pkill lists to plug the gap.
+
+**How to apply:** When adding a new cypick node to `start_background.sh`, also add its executable name to BOTH pkill pattern loops (the polite kill and the `-9` kill). When removing a node, leave its pattern in the pkill lists so stale instances get cleaned up on future runs. Never rely on `'ros2 run cypick'` alone.

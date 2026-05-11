@@ -1,0 +1,931 @@
+#!/usr/bin/env python3
+"""
+Training Image Upload Server
+
+Receives color + depth image pairs with metadata from CyPick image_capture_node.
+Saves to disk organized by date and machine ID.
+
+Usage:
+    python3 server.py                        # defaults: port 9090, saves to ./data
+    python3 server.py --port 9090 --data-dir /mnt/training-data
+
+API:
+    POST /api/upload
+        multipart/form-data with:
+          - color: PNG file
+          - depth: PNG file
+          - metadata: JSON string with timestamp, machine_id, machine_ip, intrinsics
+
+    GET /api/stats
+        Returns upload counts and disk usage.
+
+    GET /api/browse?date=2026-03-28&machine=hostname
+        Returns list of capture entries for a given date/machine.
+
+Storage layout:
+    data/
+      2026-03-28/
+        hostname/
+          001_color.png
+          001_depth.png
+          001_meta.json
+          002_color.png
+          ...
+"""
+
+import argparse
+import json
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+
+from collections import deque
+from threading import Lock
+
+import cv2
+import numpy as np
+from flask import Flask, request, jsonify, send_from_directory, Response
+
+app = Flask(__name__)
+
+DATA_DIR = Path('./data')
+PICKS_DIR = Path('./data/picks')
+
+# In-memory ring buffer of recent uploads (shared across requests)
+_recent_lock = Lock()
+_recent_uploads = deque(maxlen=500)
+_recent_picks = deque(maxlen=500)
+
+
+def _today():
+    return datetime.utcnow().strftime('%Y-%m-%d')
+
+
+def _next_index(capture_dir):
+    """Find the next sequential index in the capture directory."""
+    existing = [f.stem.split('_')[0] for f in capture_dir.glob('*_color.png')]
+    indices = []
+    for name in existing:
+        try:
+            indices.append(int(name))
+        except ValueError:
+            pass
+    return max(indices, default=0) + 1
+
+
+@app.after_request
+def add_cors(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+    return response
+
+
+@app.route('/api/upload', methods=['POST', 'OPTIONS'])
+def upload():
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    # Validate files
+    if 'color' not in request.files or 'depth' not in request.files:
+        return jsonify(success=False, error='Missing color or depth file'), 400
+
+    color_file = request.files['color']
+    depth_file = request.files['depth']
+
+    # Parse metadata
+    meta_raw = request.form.get('metadata', '{}')
+    try:
+        metadata = json.loads(meta_raw)
+    except json.JSONDecodeError:
+        return jsonify(success=False, error='Invalid metadata JSON'), 400
+
+    # Determine storage path
+    machine_id = metadata.get('machine_id', 'unknown')
+    date_str = metadata.get('timestamp_iso', '').split('T')[0] or _today()
+
+    capture_dir = DATA_DIR / date_str / machine_id
+    capture_dir.mkdir(parents=True, exist_ok=True)
+
+    idx = _next_index(capture_dir)
+    prefix = f'{idx:04d}'
+
+    # Save files
+    color_path = capture_dir / f'{prefix}_color.png'
+    depth_path = capture_dir / f'{prefix}_depth.png'
+    meta_path = capture_dir / f'{prefix}_meta.json'
+
+    color_file.save(str(color_path))
+    depth_file.save(str(depth_path))
+
+    # Enrich metadata and save
+    metadata['index'] = idx
+    metadata['saved_at'] = time.time()
+    metadata['color_file'] = str(color_path.relative_to(DATA_DIR))
+    metadata['depth_file'] = str(depth_path.relative_to(DATA_DIR))
+    meta_path.write_text(json.dumps(metadata, indent=2))
+
+    print(f'[UPLOAD] #{idx} from {machine_id} — {color_path}')
+
+    # Push to live feed ring buffer
+    entry = {
+        'index': idx,
+        'date': date_str,
+        'machine_id': machine_id,
+        'machine_ip': metadata.get('machine_ip', ''),
+        'timestamp_iso': metadata.get('timestamp_iso', ''),
+        'received_at': time.time(),
+        'color_file': str(color_path.relative_to(DATA_DIR)),
+        'depth_file': str(depth_path.relative_to(DATA_DIR)),
+    }
+    with _recent_lock:
+        _recent_uploads.appendleft(entry)
+
+    return jsonify(
+        success=True,
+        index=idx,
+        date=date_str,
+        machine_id=machine_id,
+        color_file=str(color_path.relative_to(DATA_DIR)),
+        depth_file=str(depth_path.relative_to(DATA_DIR)),
+    )
+
+
+# ============================================================
+# PICK RECORDING ENDPOINT
+# ============================================================
+def _next_pick_index(pick_dir):
+    existing = [f.stem.split('_')[0] for f in pick_dir.glob('*_pick.json')]
+    indices = []
+    for name in existing:
+        try:
+            indices.append(int(name))
+        except ValueError:
+            pass
+    return max(indices, default=0) + 1
+
+
+@app.route('/api/pick', methods=['POST', 'OPTIONS'])
+def upload_pick():
+    """Receive a pick recording bundle from pick_recorder node."""
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    meta_raw = request.form.get('metadata', '{}')
+    try:
+        metadata = json.loads(meta_raw)
+    except json.JSONDecodeError:
+        return jsonify(success=False, error='Invalid metadata JSON'), 400
+
+    machine_id = metadata.get('machine_id', 'unknown')
+    date_str = metadata.get('start_iso', '').split('T')[0] or _today()
+
+    pick_dir = PICKS_DIR / date_str / machine_id
+    pick_dir.mkdir(parents=True, exist_ok=True)
+
+    idx = _next_pick_index(pick_dir)
+    prefix = f'{idx:04d}'
+
+    # Save images if present
+    color_rel = ''
+    depth_rel = ''
+    if 'color' in request.files:
+        color_path = pick_dir / f'{prefix}_color.png'
+        request.files['color'].save(str(color_path))
+        color_rel = str(color_path.relative_to(DATA_DIR))
+
+    if 'depth' in request.files:
+        depth_path = pick_dir / f'{prefix}_depth.png'
+        request.files['depth'].save(str(depth_path))
+        depth_rel = str(depth_path.relative_to(DATA_DIR))
+
+    # Enrich and save metadata
+    metadata['pick_index'] = idx
+    metadata['saved_at'] = time.time()
+    metadata['color_file'] = color_rel
+    metadata['depth_file'] = depth_rel
+
+    pick_path = pick_dir / f'{prefix}_pick.json'
+    pick_path.write_text(json.dumps(metadata, indent=2))
+
+    outcome = metadata.get('outcome', '?')
+    duration = metadata.get('duration_sec', 0)
+    n_dets = len(metadata.get('detections', []))
+    print(f'[PICK] #{idx} from {machine_id} — {outcome} ({duration}s, {n_dets} dets)')
+
+    # Push to live feed
+    entry = {
+        'pick_index': idx,
+        'date': date_str,
+        'machine_id': machine_id,
+        'machine_ip': metadata.get('machine_ip', ''),
+        'outcome': outcome,
+        'duration_sec': duration,
+        'num_detections': n_dets,
+        'start_iso': metadata.get('start_iso', ''),
+        'received_at': time.time(),
+        'color_file': color_rel,
+        'depth_file': depth_rel,
+        'grip_events': metadata.get('grip_events', []),
+        'detections': metadata.get('detections', []),
+    }
+    with _recent_lock:
+        _recent_picks.appendleft(entry)
+
+    return jsonify(success=True, pick_index=idx, outcome=outcome)
+
+
+@app.route('/api/picks/recent', methods=['GET'])
+def recent_picks():
+    """Return recent pick recordings."""
+    limit = min(int(request.args.get('limit', 100)), 500)
+    since = float(request.args.get('since', 0))
+    with _recent_lock:
+        if since > 0:
+            items = [e for e in _recent_picks if e['received_at'] > since]
+        else:
+            items = list(_recent_picks)[:limit]
+    return jsonify(success=True, picks=items)
+
+
+@app.route('/api/picks/browse', methods=['GET'])
+def browse_picks():
+    """List picks for a date/machine. Returns metadata for each."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+    date_dir = PICKS_DIR / date
+    if not date_dir.exists():
+        return jsonify(success=True, picks=[], machines=[])
+
+    machines = [d.name for d in sorted(date_dir.iterdir()) if d.is_dir()]
+    picks_out = []
+    target_dirs = [date_dir / machine] if machine else [date_dir / m for m in machines]
+
+    for mdir in target_dirs:
+        if not mdir.is_dir():
+            continue
+        for pf in sorted(mdir.glob('*_pick.json')):
+            try:
+                p = json.loads(pf.read_text())
+                p['_machine'] = mdir.name
+                picks_out.append(p)
+            except Exception:
+                pass
+
+    return jsonify(success=True, machines=machines, picks=picks_out)
+
+
+@app.route('/api/picks/download/<date>/<machine>/<int:index>')
+def download_pick(date, machine, index):
+    """Download a pick bundle as a zip file."""
+    import zipfile
+    pick_dir = PICKS_DIR / date / machine
+    prefix = f'{index:04d}'
+
+    pick_json = pick_dir / f'{prefix}_pick.json'
+    if not pick_json.exists():
+        return jsonify(success=False, error='Pick not found'), 404
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for f in pick_dir.glob(f'{prefix}_*'):
+            zf.write(f, f.name)
+    buf.seek(0)
+
+    filename = f'pick_{date}_{machine}_{prefix}.zip'
+    return Response(
+        buf.getvalue(),
+        mimetype='application/zip',
+        headers={'Content-Disposition': f'attachment; filename={filename}'},
+    )
+
+
+@app.route('/api/stats', methods=['GET'])
+def stats():
+    """Return upload stats: total count, per-date counts, disk usage."""
+    total = 0
+    dates = {}
+    total_bytes = 0
+
+    if DATA_DIR.exists():
+        for date_dir in sorted(DATA_DIR.iterdir()):
+            if not date_dir.is_dir():
+                continue
+            date_count = 0
+            for machine_dir in date_dir.iterdir():
+                if not machine_dir.is_dir():
+                    continue
+                count = len(list(machine_dir.glob('*_color.png')))
+                date_count += count
+                for f in machine_dir.iterdir():
+                    total_bytes += f.stat().st_size
+            dates[date_dir.name] = date_count
+            total += date_count
+
+    return jsonify(
+        success=True,
+        total_captures=total,
+        dates=dates,
+        disk_usage_mb=round(total_bytes / (1024 * 1024), 1),
+    )
+
+
+@app.route('/api/browse', methods=['GET'])
+def browse():
+    """List captures for a given date and optionally machine."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+
+    date_dir = DATA_DIR / date
+    if not date_dir.exists():
+        return jsonify(success=True, captures=[], machines=[])
+
+    machines = [d.name for d in sorted(date_dir.iterdir()) if d.is_dir()]
+
+    captures = []
+    target_dirs = [date_dir / machine] if machine else [date_dir / m for m in machines]
+
+    for mdir in target_dirs:
+        if not mdir.is_dir():
+            continue
+        for meta_file in sorted(mdir.glob('*_meta.json')):
+            try:
+                meta = json.loads(meta_file.read_text())
+                meta['_machine'] = mdir.name
+                captures.append(meta)
+            except Exception:
+                pass
+
+    return jsonify(success=True, machines=machines, captures=captures)
+
+
+@app.route('/api/recent', methods=['GET'])
+def recent():
+    """Return the N most recent uploads (default 100). Used by live dashboard."""
+    limit = min(int(request.args.get('limit', 100)), 500)
+    since = float(request.args.get('since', 0))  # unix timestamp — only return newer
+    with _recent_lock:
+        if since > 0:
+            items = [e for e in _recent_uploads if e['received_at'] > since]
+        else:
+            items = list(_recent_uploads)[:limit]
+    return jsonify(success=True, uploads=items)
+
+
+@app.route('/api/machines', methods=['GET'])
+def machines():
+    """Return per-machine summary: latest capture, total count, IP."""
+    date = request.args.get('date', _today())
+    date_dir = DATA_DIR / date
+    result = {}
+    if date_dir.exists():
+        for mdir in sorted(date_dir.iterdir()):
+            if not mdir.is_dir():
+                continue
+            metas = sorted(mdir.glob('*_meta.json'))
+            count = len(metas)
+            latest = {}
+            if metas:
+                try:
+                    latest = json.loads(metas[-1].read_text())
+                except Exception:
+                    pass
+            result[mdir.name] = {
+                'count': count,
+                'latest_color': latest.get('color_file', ''),
+                'latest_depth': latest.get('depth_file', ''),
+                'latest_time': latest.get('timestamp_iso', ''),
+                'machine_ip': latest.get('machine_ip', ''),
+            }
+    return jsonify(success=True, date=date, machines=result)
+
+
+@app.route('/data/<path:filepath>')
+def serve_image(filepath):
+    """Serve saved images directly."""
+    return send_from_directory(str(DATA_DIR), filepath)
+
+
+@app.route('/thumb/<path:filepath>')
+def serve_thumb(filepath):
+    """Serve a resized thumbnail (default 320px wide). Much faster for grids."""
+    width = int(request.args.get('w', 320))
+    full_path = DATA_DIR / filepath
+    if not full_path.exists():
+        return 'Not found', 404
+    img = cv2.imread(str(full_path), cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return 'Unreadable image', 500
+    h, w_orig = img.shape[:2]
+    scale = width / w_orig
+    thumb = cv2.resize(img, (width, int(h * scale)), interpolation=cv2.INTER_AREA)
+    _, buf = cv2.imencode('.jpg', thumb, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    return Response(buf.tobytes(), mimetype='image/jpeg')
+
+
+@app.route('/')
+def dashboard():
+    """Live upload dashboard."""
+    return Response(DASHBOARD_HTML, mimetype='text/html')
+
+
+@app.route('/picks')
+def picks_page():
+    """Pick recordings browser/viewer."""
+    return Response(PICKS_HTML, mimetype='text/html')
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify(status='ok', data_dir=str(DATA_DIR.resolve()))
+
+
+# ============================================================
+# INLINE DASHBOARD HTML
+# ============================================================
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Training Capture - Live</title>
+<style>
+:root{--bg:#0f1117;--card:#1a1d27;--border:#2a2d3a;--text:#e0e0e0;--muted:#888;--green:#4ade80;--blue:#60a5fa;--red:#f87171;--orange:#fb923c;}
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);overflow-x:hidden;}
+.header{background:var(--card);border-bottom:1px solid var(--border);padding:12px 24px;display:flex;justify-content:space-between;align-items:center;}
+.header h1{font-size:18px;font-weight:600;}
+.header .stats{font-size:13px;color:var(--muted);}
+.header .stats span{color:var(--green);font-weight:600;}
+.content{display:flex;height:calc(100vh - 52px);}
+.machines-panel{width:320px;min-width:320px;border-right:1px solid var(--border);overflow-y:auto;padding:12px;}
+.machines-panel h2{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:10px;}
+.machine-card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:8px;cursor:pointer;transition:border-color 0.2s;}
+.machine-card:hover,.machine-card.active{border-color:var(--blue);}
+.machine-card .name{font-weight:600;font-size:14px;}
+.machine-card .info{font-size:11px;color:var(--muted);margin-top:2px;}
+.machine-card .count{float:right;background:var(--border);border-radius:12px;padding:2px 8px;font-size:12px;font-weight:600;}
+.machine-card .count.new{background:var(--green);color:#000;}
+.machine-card .thumb{width:100%;height:80px;object-fit:cover;border-radius:4px;margin-top:6px;background:var(--bg);}
+.feed-panel{flex:1;overflow-y:auto;padding:16px;}
+.feed-panel h2{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;}
+.feed-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;}
+.capture-card{background:var(--card);border:1px solid var(--border);border-radius:8px;overflow:hidden;transition:border-color 0.3s;}
+.capture-card.fresh{border-color:var(--green);animation:pulse 1s ease-out;}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(74,222,128,0.4);}100%{box-shadow:0 0 0 12px rgba(74,222,128,0);}}
+.capture-card .images{display:flex;gap:2px;background:var(--bg);}
+.capture-card .images img{width:50%;height:140px;object-fit:cover;}
+.capture-card .meta{padding:8px 10px;font-size:11px;}
+.capture-card .meta .machine{font-weight:600;font-size:13px;color:var(--blue);}
+.capture-card .meta .time{color:var(--muted);}
+.capture-card .meta .ip{color:var(--muted);font-size:10px;}
+.filter-bar{display:flex;gap:8px;align-items:center;margin-bottom:12px;}
+.filter-bar select,.filter-bar input{background:var(--card);border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius:4px;font-size:12px;}
+.badge{display:inline-block;background:var(--green);color:#000;font-size:11px;font-weight:700;padding:1px 6px;border-radius:8px;margin-left:6px;}
+.empty{color:var(--muted);text-align:center;padding:60px 20px;font-size:14px;}
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>Training Capture - Live Feed</h1>
+  <a href="/picks" style="color:#60a5fa;font-size:13px;">Pick Browser &rarr;</a>
+  <div class="stats">
+    Today: <span id="statToday">0</span> captures from <span id="statMachines">0</span> machines
+    &nbsp;|&nbsp; Total disk: <span id="statDisk">--</span> MB
+    &nbsp;|&nbsp; <span id="statLive" style="color:var(--green);">polling...</span>
+  </div>
+</div>
+<div class="content">
+  <div class="machines-panel">
+    <h2>Machines</h2>
+    <div id="machineList"><div class="empty">Waiting for uploads...</div></div>
+  </div>
+  <div class="feed-panel">
+    <div class="filter-bar">
+      <h2 style="margin:0;">Live Feed</h2>
+      <select id="filterMachine" onchange="applyFilter()">
+        <option value="">All machines</option>
+      </select>
+      <span id="feedCount" style="font-size:11px;color:var(--muted);"></span>
+    </div>
+    <div id="feedGrid" class="feed-grid">
+      <div class="empty" id="feedEmpty">No captures yet. Enable capture mode on your machines.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const POLL_MS = 2000;
+let lastTimestamp = 0;
+let allUploads = [];
+let filterMachine = '';
+let knownMachines = new Set();
+
+function fmt(ts) {
+  if (!ts) return '';
+  const d = new Date(ts.includes('T') ? ts : ts * 1000);
+  return d.toLocaleTimeString();
+}
+
+function imgUrl(path, w) {
+  return '/thumb/' + path + '?w=' + (w || 320);
+}
+function fullUrl(path) {
+  return '/data/' + path;
+}
+
+function renderMachines(machines) {
+  const el = document.getElementById('machineList');
+  const names = Object.keys(machines).sort();
+  if (!names.length) { el.innerHTML = '<div class="empty">Waiting for uploads...</div>'; return; }
+
+  // Update filter dropdown
+  const sel = document.getElementById('filterMachine');
+  names.forEach(n => {
+    if (!knownMachines.has(n)) {
+      knownMachines.add(n);
+      const opt = document.createElement('option');
+      opt.value = n; opt.textContent = n;
+      sel.appendChild(opt);
+    }
+  });
+
+  el.innerHTML = names.map(name => {
+    const m = machines[name];
+    const thumb = m.latest_color ? `<img class="thumb" src="${imgUrl(m.latest_color, 200)}" loading="lazy">` : '';
+    return `<div class="machine-card ${filterMachine===name?'active':''}" onclick="setFilter('${name}')">
+      <span class="count">${m.count}</span>
+      <div class="name">${name}</div>
+      <div class="info">${m.machine_ip || 'no IP'} &mdash; last: ${fmt(m.latest_time)}</div>
+      ${thumb}
+    </div>`;
+  }).join('');
+
+  document.getElementById('statMachines').textContent = names.length;
+  const total = names.reduce((s,n) => s + machines[n].count, 0);
+  document.getElementById('statToday').textContent = total;
+}
+
+function renderFeed() {
+  const grid = document.getElementById('feedGrid');
+  const empty = document.getElementById('feedEmpty');
+  const filtered = filterMachine ? allUploads.filter(u => u.machine_id === filterMachine) : allUploads;
+  document.getElementById('feedCount').textContent = filtered.length + ' shown';
+
+  if (!filtered.length) {
+    grid.innerHTML = '';
+    empty.style.display = 'block';
+    return;
+  }
+  empty.style.display = 'none';
+
+  // Only render top 200
+  const show = filtered.slice(0, 200);
+  grid.innerHTML = show.map((u, i) => {
+    const fresh = (Date.now()/1000 - u.received_at) < 5 ? 'fresh' : '';
+    return `<div class="capture-card ${fresh}">
+      <div class="images">
+        <a href="${fullUrl(u.color_file)}" target="_blank"><img src="${imgUrl(u.color_file, 320)}" loading="lazy" title="color (click for full)"></a>
+        <a href="${fullUrl(u.depth_file)}" target="_blank"><img src="${imgUrl(u.depth_file, 320)}" loading="lazy" title="depth (click for full)"></a>
+      </div>
+      <div class="meta">
+        <span class="machine">${u.machine_id}</span>
+        <span class="badge">#${u.index}</span>
+        <br><span class="time">${fmt(u.timestamp_iso)}</span>
+        <span class="ip">&nbsp;${u.machine_ip}</span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function setFilter(name) {
+  filterMachine = (filterMachine === name) ? '' : name;
+  document.getElementById('filterMachine').value = filterMachine;
+  renderFeed();
+  // highlight
+  document.querySelectorAll('.machine-card').forEach(c => c.classList.remove('active'));
+  if (filterMachine) {
+    document.querySelectorAll('.machine-card').forEach(c => {
+      if (c.querySelector('.name').textContent === filterMachine) c.classList.add('active');
+    });
+  }
+}
+
+function applyFilter() {
+  filterMachine = document.getElementById('filterMachine').value;
+  renderFeed();
+}
+
+async function poll() {
+  try {
+    // Fetch new uploads since last timestamp
+    const r = await fetch(`/api/recent?since=${lastTimestamp}`);
+    const d = await r.json();
+    if (d.success && d.uploads.length > 0) {
+      // Prepend new uploads
+      allUploads = d.uploads.concat(allUploads);
+      // Trim to 500
+      if (allUploads.length > 500) allUploads.length = 500;
+      lastTimestamp = d.uploads[0].received_at;
+      renderFeed();
+    }
+
+    // Fetch machine summary
+    const r2 = await fetch('/api/machines');
+    const d2 = await r2.json();
+    if (d2.success) renderMachines(d2.machines);
+
+    // Disk stats (less frequent, piggyback)
+    const r3 = await fetch('/api/stats');
+    const d3 = await r3.json();
+    if (d3.success) document.getElementById('statDisk').textContent = d3.disk_usage_mb;
+
+    document.getElementById('statLive').textContent = 'live';
+    document.getElementById('statLive').style.color = 'var(--green)';
+  } catch(e) {
+    document.getElementById('statLive').textContent = 'disconnected';
+    document.getElementById('statLive').style.color = 'var(--red)';
+  }
+}
+
+// Initial load: get everything from today
+async function init() {
+  const r = await fetch('/api/recent?limit=200');
+  const d = await r.json();
+  if (d.success) {
+    allUploads = d.uploads;
+    if (allUploads.length > 0) lastTimestamp = allUploads[0].received_at;
+    renderFeed();
+  }
+  poll();
+  setInterval(poll, POLL_MS);
+}
+
+init();
+</script>
+</body>
+</html>"""
+
+
+PICKS_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pick Recordings</title>
+<style>
+:root{--bg:#0f1117;--card:#1a1d27;--border:#2a2d3a;--text:#e0e0e0;--muted:#888;--green:#4ade80;--red:#f87171;--blue:#60a5fa;--orange:#fb923c;}
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);}
+a{color:var(--blue);text-decoration:none;}
+.header{background:var(--card);border-bottom:1px solid var(--border);padding:12px 24px;display:flex;justify-content:space-between;align-items:center;}
+.header h1{font-size:18px;font-weight:600;}
+.header .nav{display:flex;gap:16px;font-size:13px;}
+.content{display:flex;height:calc(100vh - 52px);}
+.sidebar{width:280px;min-width:280px;border-right:1px solid var(--border);overflow-y:auto;padding:12px;}
+.sidebar h3{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin:12px 0 6px;}
+.machine-item{padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px;display:flex;justify-content:space-between;margin-bottom:2px;}
+.machine-item:hover,.machine-item.active{background:var(--border);}
+.machine-item .cnt{color:var(--muted);font-size:11px;}
+.main{flex:1;overflow-y:auto;padding:16px;}
+.controls{display:flex;gap:8px;align-items:center;margin-bottom:16px;flex-wrap:wrap;}
+.controls input,.controls select{background:var(--card);border:1px solid var(--border);color:var(--text);padding:5px 10px;border-radius:4px;font-size:12px;}
+.controls button{background:var(--border);border:none;color:var(--text);padding:5px 12px;border-radius:4px;cursor:pointer;font-size:12px;}
+.controls button:hover{background:var(--blue);color:#000;}
+table{width:100%;border-collapse:collapse;font-size:12px;}
+th{text-align:left;padding:8px 10px;border-bottom:2px solid var(--border);color:var(--muted);font-size:11px;text-transform:uppercase;position:sticky;top:0;background:var(--bg);}
+td{padding:6px 10px;border-bottom:1px solid var(--border);}
+tr:hover{background:var(--card);}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;}
+.badge.success{background:#166534;color:var(--green);}
+.badge.fail{background:#7f1d1d;color:var(--red);}
+.thumb{width:80px;height:50px;object-fit:cover;border-radius:4px;cursor:pointer;}
+.detail-panel{position:fixed;top:0;right:0;width:520px;height:100vh;background:var(--card);border-left:2px solid var(--border);overflow-y:auto;padding:20px;z-index:100;display:none;}
+.detail-panel.open{display:block;}
+.detail-panel .close{float:right;cursor:pointer;font-size:20px;color:var(--muted);padding:4px 8px;}
+.detail-panel .close:hover{color:var(--text);}
+.detail-panel h2{font-size:16px;margin-bottom:12px;}
+.detail-panel img{width:100%;border-radius:4px;margin-bottom:8px;}
+.detail-panel .meta-grid{display:grid;grid-template-columns:120px 1fr;gap:4px 8px;font-size:12px;margin-bottom:16px;}
+.detail-panel .meta-grid dt{color:var(--muted);}
+.detail-panel pre{background:var(--bg);padding:10px;border-radius:6px;font-size:11px;overflow-x:auto;max-height:300px;overflow-y:auto;}
+.empty{color:var(--muted);text-align:center;padding:60px;font-size:14px;}
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>Pick Recordings</h1>
+  <div class="nav">
+    <a href="/">Live Captures</a>
+    <a href="/picks">Pick Browser</a>
+    <span style="color:var(--muted);" id="pickStats">--</span>
+  </div>
+</div>
+<div class="content">
+  <div class="sidebar">
+    <h3>Date</h3>
+    <input type="date" id="dateInput" onchange="loadPicks()" style="width:100%;background:var(--card);border:1px solid var(--border);color:var(--text);padding:6px;border-radius:4px;">
+    <h3>Machines</h3>
+    <div id="machineList"><div class="empty" style="padding:20px;">Select a date</div></div>
+  </div>
+  <div class="main">
+    <div class="controls">
+      <select id="filterOutcome" onchange="renderTable()">
+        <option value="">All outcomes</option>
+        <option value="success">Success only</option>
+        <option value="fail">Fail only</option>
+      </select>
+      <span id="resultCount" style="font-size:11px;color:var(--muted);"></span>
+      <span style="flex:1;"></span>
+      <button onclick="toggleAutoRefresh()" id="autoRefreshBtn">Auto-refresh: OFF</button>
+    </div>
+    <table>
+      <thead><tr>
+        <th>#</th><th>Machine</th><th>Outcome</th><th>Duration</th><th>Detections</th><th>Grips</th><th>Time</th><th>Image</th><th>Actions</th>
+      </tr></thead>
+      <tbody id="pickTable"><tr><td colspan="9" class="empty">Select a date to browse picks</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
+<!-- Detail slide-out panel -->
+<div class="detail-panel" id="detailPanel">
+  <span class="close" onclick="closeDetail()">&times;</span>
+  <div id="detailContent"></div>
+</div>
+
+<script>
+let allPicks = [];
+let filterMachine = '';
+let autoRefresh = false;
+let autoRefreshTimer = null;
+
+// Set date to today
+document.getElementById('dateInput').value = new Date().toISOString().split('T')[0];
+
+function getDate() { return document.getElementById('dateInput').value; }
+
+async function loadPicks() {
+  const date = getDate();
+  const r = await fetch('/api/picks/browse?date=' + date + (filterMachine ? '&machine=' + filterMachine : ''));
+  const d = await r.json();
+  if (!d.success) return;
+
+  allPicks = d.picks || [];
+  renderMachines(d.machines || []);
+  renderTable();
+  document.getElementById('pickStats').textContent =
+    allPicks.length + ' picks on ' + date;
+}
+
+function renderMachines(machines) {
+  const el = document.getElementById('machineList');
+  if (!machines.length) { el.innerHTML = '<div class="empty" style="padding:20px;">No picks</div>'; return; }
+
+  // Count per machine
+  const counts = {};
+  allPicks.forEach(p => { counts[p._machine] = (counts[p._machine]||0) + 1; });
+
+  el.innerHTML = '<div class="machine-item ' + (!filterMachine?'active':'') + '" onclick="setMachine(\'\')">All<span class="cnt">' + allPicks.length + '</span></div>'
+    + machines.map(m =>
+      '<div class="machine-item ' + (filterMachine===m?'active':'') + '" onclick="setMachine(\'' + m + '\')">'
+      + m + '<span class="cnt">' + (counts[m]||0) + '</span></div>'
+    ).join('');
+}
+
+function setMachine(m) {
+  filterMachine = m;
+  loadPicks();
+}
+
+function renderTable() {
+  const outcome = document.getElementById('filterOutcome').value;
+  let picks = allPicks;
+  if (filterMachine) picks = picks.filter(p => p._machine === filterMachine);
+  if (outcome) picks = picks.filter(p => p.outcome === outcome);
+
+  document.getElementById('resultCount').textContent = picks.length + ' picks';
+
+  const tbody = document.getElementById('pickTable');
+  if (!picks.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="empty">No picks match filter</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = picks.reverse().map(p => {
+    const oc = p.outcome === 'success'
+      ? '<span class="badge success">SUCCESS</span>'
+      : '<span class="badge fail">FAIL</span>';
+    const grips = (p.grip_events||[]).map(g => g.quality).join(',') || '--';
+    const thumb = p.color_file
+      ? '<img class="thumb" src="/thumb/' + p.color_file + '?w=160" loading="lazy" onclick="openDetail(' + p.pick_index + ',\'' + p._machine + '\')">'
+      : '--';
+    const t = p.start_iso ? p.start_iso.split('T')[1]?.replace('Z','') : '';
+    const dl = '/api/picks/download/' + getDate() + '/' + p._machine + '/' + p.pick_index;
+    return '<tr>' +
+      '<td>' + p.pick_index + '</td>' +
+      '<td>' + (p._machine||p.machine_id) + '</td>' +
+      '<td>' + oc + '</td>' +
+      '<td>' + (p.duration_sec||0) + 's</td>' +
+      '<td>' + (p.detections||[]).length + '</td>' +
+      '<td>' + grips + '</td>' +
+      '<td>' + t + '</td>' +
+      '<td>' + thumb + '</td>' +
+      '<td><a href="' + dl + '">zip</a></td>' +
+      '</tr>';
+  }).join('');
+}
+
+function openDetail(idx, machine) {
+  const pick = allPicks.find(p => p.pick_index === idx && p._machine === machine);
+  if (!pick) return;
+
+  const panel = document.getElementById('detailPanel');
+  const content = document.getElementById('detailContent');
+
+  const colorImg = pick.color_file ? '<img src="/data/' + pick.color_file + '">' : '';
+  const depthImg = pick.depth_file ? '<img src="/data/' + pick.depth_file + '">' : '';
+
+  const grips = (pick.grip_events||[]).map(g =>
+    'quality=' + g.quality + ' at ' + new Date(g.time*1000).toLocaleTimeString()
+  ).join('<br>') || 'none';
+
+  const stateLog = (pick.state_log||[]).map(s =>
+    s.from + ' -> ' + s.to + ' at ' + new Date(s.time*1000).toLocaleTimeString()
+  ).join('\n') || 'none';
+
+  const dets = JSON.stringify(pick.detections||[], null, 2);
+
+  const dl = '/api/picks/download/' + getDate() + '/' + machine + '/' + idx;
+
+  content.innerHTML = `
+    <h2>Pick #${idx} &mdash; ${pick.outcome === 'success' ? '<span style="color:var(--green)">SUCCESS</span>' : '<span style="color:var(--red)">FAIL</span>'}</h2>
+    ${colorImg}
+    ${depthImg}
+    <dl class="meta-grid">
+      <dt>Machine</dt><dd>${pick.machine_id||machine}</dd>
+      <dt>IP</dt><dd>${pick.machine_ip||'--'}</dd>
+      <dt>Start</dt><dd>${pick.start_iso||'--'}</dd>
+      <dt>Duration</dt><dd>${pick.duration_sec||0}s</dd>
+      <dt>Detections</dt><dd>${(pick.detections||[]).length}</dd>
+      <dt>Last state</dt><dd>${pick.last_state_str||'--'}</dd>
+    </dl>
+    <h3 style="font-size:13px;margin-bottom:6px;">Grip Events</h3>
+    <div style="font-size:11px;margin-bottom:12px;">${grips}</div>
+    <h3 style="font-size:13px;margin-bottom:6px;">State Log</h3>
+    <pre>${stateLog}</pre>
+    <h3 style="font-size:13px;margin:12px 0 6px;">Detections</h3>
+    <pre>${dets}</pre>
+    <div style="margin-top:12px;"><a href="${dl}"><button style="background:var(--blue);color:#000;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;">Download ZIP</button></a></div>
+  `;
+
+  panel.classList.add('open');
+}
+
+function closeDetail() {
+  document.getElementById('detailPanel').classList.remove('open');
+}
+
+function toggleAutoRefresh() {
+  autoRefresh = !autoRefresh;
+  const btn = document.getElementById('autoRefreshBtn');
+  if (autoRefresh) {
+    btn.textContent = 'Auto-refresh: ON';
+    autoRefreshTimer = setInterval(loadPicks, 3000);
+  } else {
+    btn.textContent = 'Auto-refresh: OFF';
+    if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+  }
+}
+
+// Close detail panel on Escape
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDetail(); });
+
+// Initial load
+loadPicks();
+</script>
+</body>
+</html>"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Training Image Upload Server')
+    parser.add_argument('--port', type=int, default=9090, help='Port to listen on')
+    parser.add_argument('--host', default='0.0.0.0', help='Host to bind to')
+    parser.add_argument('--data-dir', default='./data', help='Directory to save uploads')
+    args = parser.parse_args()
+
+    global DATA_DIR, PICKS_DIR
+    DATA_DIR = Path(args.data_dir)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PICKS_DIR = DATA_DIR / 'picks'
+    PICKS_DIR.mkdir(parents=True, exist_ok=True)
+
+    print(f'Training Upload Server starting on http://{args.host}:{args.port}')
+    print(f'Data directory: {DATA_DIR.resolve()}')
+    app.run(host=args.host, port=args.port, debug=False)
+
+
+if __name__ == '__main__':
+    main()

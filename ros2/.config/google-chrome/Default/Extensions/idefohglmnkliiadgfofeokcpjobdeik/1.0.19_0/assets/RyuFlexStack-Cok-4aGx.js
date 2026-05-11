@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-QgZyJbn2.js";import{z as t}from"./segmentTrack-pNMeys8c.js";var n=e();function r({alignItems:e=`stretch`,...r}){return(0,n.jsx)(t,{...r,direction:`column`,alignItems:e})}r.displayName=`RyuFlexStack`;export{r as t};

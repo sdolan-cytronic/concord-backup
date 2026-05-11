@@ -1,0 +1,26 @@
+these dont need live update
+ network.robot_ip          │ string │ robot_server, system_monitor │ Yes
+  
+  
+  
+  these should be live
+  robot_motion.approach_height                     │ float │ robot_server, urscript_generator   │ No          │
+  ├──────────────────────────────────────────────────┼───────┼────────────────────────────────────┼─────────────┤
+  │ robot_motion.pick_suction_on_get_grip_delay_time │ float │ line_item_base, urscript_generator │ No          │
+  ├──────────────────────────────────────────────────┼───────┼────────────────────────────────────┼─────────────┤
+  │ robot_motion.drop_suction_off_delay_time         │ float │ line_item_base, urscript_generator │ No          │
+  ├──────────────────────────────────────────────────┼───────┼────────────────────────────────────┼─────────────┤
+  │ robot_motion.drop_height                         │ float │ robot_server                       │ No          │
+  ├──────────────────────────────────────────────────┼───────┼────────────────────────────────────┼─────────────┤
+  │ robot_motion.sleep_time                          │ float │ robot_server                       │ Yes         │
+  ├──────────────────────────────────────────────────┼───────┼────────────────────────────────────┼─────────────┤
+  │ robot_motion.end_effector_width                  │ float │ robot_server, best_pick_server     │ Yes         │
+  ├──────────────────────────────────────────────────┼───────┼────────────────────────────────────┼─────────────┤
+  │ robot_motion.suction_sensor_enabled              │ bool  │ line_item_base, urscript_generator │ No          │
+  ├──────────────────────────────────────────────────┼───────┼────────────────────────────────────┼─────────────┤
+  │ robot_motion.socket_timeout                      │ float │ robot_server                       │ No          │
+  ├──────────────────────────────────────────────────┼───────┼────────────────────────────────────┼─────────────┤
+  │ robot_motion.reconnect_wait_timeout              │ float │ robot_server                       │ No          │
+  ├──────────────────────────────────────────────────┼───────┼────────────────────────────────────┼─────────────┤
+  │ robot_motion.connection_check_rate_hz            │ float │ robot_server                       │ No          │
+  └──────────────────────────────────────────────────┴───────┴────────────────────────────────────┴─────────────┘

@@ -1,0 +1,13 @@
+#include <rclcpp/rclcpp.hpp>
+#include "cypick_robot_server/robot_server_node.hpp"
+
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  auto node = std::make_shared<cypick_robot_server::RobotServerNode>();
+  RCLCPP_INFO(node->get_logger(),
+              "Robot server ready: motion services + 11 dashboard (lifecycle) services");
+  rclcpp::spin(node);
+  rclcpp::shutdown();
+  return 0;
+}

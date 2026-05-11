@@ -1,0 +1,1 @@
+- [Transform calibration ignores rotation](feedback_transform_rotation.md) — autobag ArUco/camera transform: only X/Y/Z matter, never validate rotation

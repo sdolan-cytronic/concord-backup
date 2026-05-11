@@ -1,0 +1,16 @@
+{
+  "package_name": "cypick_msgs",
+  "non_idl_tuples": [
+    "/home/ros2/autobag/src/cypick_msgs:msg/Detection.msg",
+    "/home/ros2/autobag/src/cypick_msgs:msg/GripQuality.msg",
+    "/home/ros2/autobag/src/cypick_msgs:msg/DetectionObservation.msg",
+    "/home/ros2/autobag/src/cypick_msgs:msg/RobotServerObservation.msg",
+    "/home/ros2/autobag/src/cypick_msgs:msg/BestPickObservation.msg",
+    "/home/ros2/autobag/src/cypick_msgs:srv/DetectedObjects.srv",
+    "/home/ros2/autobag/src/cypick_msgs:srv/BestPick.srv",
+    "/home/ros2/autobag/src/cypick_msgs:srv/LineItem.srv",
+    "/home/ros2/autobag/src/cypick_msgs:srv/MoveRobot.srv",
+    "/home/ros2/autobag/src/cypick_msgs:srv/PrintAndPick.srv",
+    "/home/ros2/autobag/src/cypick_msgs:srv/SetZPLData.srv"
+  ]
+}

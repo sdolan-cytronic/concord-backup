@@ -1,0 +1,24 @@
+unning Llama 3B:                                                                                                                                                                                               
+                                                                                                                                                                                                                    
+    Most common options:                                                                                                                                                                                            
+
+    1. Ollama (easiest):                                                                                                                                                                                            
+    ollama run llama3.2:3b
+    1. Install from ollama.com first, then that command pulls and runs it.
+    2. llama.cpp:
+    ./llama-cli -m llama-3.2-3b.gguf -p "your prompt"
+    2. Or interactive: add -i flag.
+    3. Hugging Face transformers (Python):
+    from transformers import pipeline
+    pipe = pipeline("text-generation", model="meta-llama/Llama-3.2-3B")
+
+    Desktop shortcut: I can't create one — I have no tools available in this response. To do it yourself on Linux, create ~/.local/share/applications/llama.desktop:
+
+    [Desktop Entry]
+    Name=Llama 3B
+    Exec=gnome-terminal -- ollama run llama3.2:3b
+    Terminal=false
+    Type=Application
+    Icon=utilities-terminal
+
+    Then chmod +x it. Ask the main agent if you'd like it created for you.

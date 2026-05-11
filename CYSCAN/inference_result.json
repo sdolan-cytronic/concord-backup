@@ -1,0 +1,123 @@
+[
+    {
+        "count_objects": 10,
+        "predictions": {
+            "image": {
+                "width": 1280,
+                "height": 720
+            },
+            "predictions": [
+                {
+                    "width": 159.84375,
+                    "height": 208.59375,
+                    "x": 857.5,
+                    "y": 385.3125,
+                    "confidence": 0.9746743440628052,
+                    "class_id": 4,
+                    "class": "735745763063",
+                    "detection_id": "341e1956-af1d-4434-82c2-9b694ceb85d1",
+                    "parent_id": "image"
+                },
+                {
+                    "width": 168.4375,
+                    "height": 226.5625,
+                    "x": 488.125,
+                    "y": 463.125,
+                    "confidence": 0.9738484621047974,
+                    "class_id": 5,
+                    "class": "735745763759",
+                    "detection_id": "caeceae4-9e9d-4b03-ab86-972628563f2f",
+                    "parent_id": "image"
+                },
+                {
+                    "width": 183.28125,
+                    "height": 225.46875,
+                    "x": 670.625,
+                    "y": 327.5,
+                    "confidence": 0.9730222225189209,
+                    "class_id": 4,
+                    "class": "735745763063",
+                    "detection_id": "ba5a680c-e140-47ab-9518-4f74ab88e766",
+                    "parent_id": "image"
+                },
+                {
+                    "width": 114.296875,
+                    "height": 199.84375,
+                    "x": 610.625,
+                    "y": 434.6875,
+                    "confidence": 0.9721299409866333,
+                    "class_id": 4,
+                    "class": "735745763063",
+                    "detection_id": "f6bd5282-85e9-416a-9904-79d6fbaf1c94",
+                    "parent_id": "image"
+                },
+                {
+                    "width": 191.40625,
+                    "height": 132.34375,
+                    "x": 821.875,
+                    "y": 493.125,
+                    "confidence": 0.9678462743759155,
+                    "class_id": 4,
+                    "class": "735745763063",
+                    "detection_id": "6c6f6cb3-db62-42fa-88ea-4f94198f2ff8",
+                    "parent_id": "image"
+                },
+                {
+                    "width": 102.5,
+                    "height": 206.5625,
+                    "x": 768.125,
+                    "y": 330.625,
+                    "confidence": 0.9606479406356812,
+                    "class_id": 4,
+                    "class": "735745763063",
+                    "detection_id": "9082d7c2-6a52-4fc6-b8d8-2acf5353fefb",
+                    "parent_id": "image"
+                },
+                {
+                    "width": 136.328125,
+                    "height": 96.953125,
+                    "x": 513.4375,
+                    "y": 290.0,
+                    "confidence": 0.9494023323059082,
+                    "class_id": 4,
+                    "class": "735745763063",
+                    "detection_id": "936fb58d-9304-47bd-beaa-c38747a65a5e",
+                    "parent_id": "image"
+                },
+                {
+                    "width": 141.40625,
+                    "height": 77.1875,
+                    "x": 480.3125,
+                    "y": 335.9375,
+                    "confidence": 0.9466886520385742,
+                    "class_id": 4,
+                    "class": "735745763063",
+                    "detection_id": "549b1c2a-0e34-4240-aa34-b58c547f475a",
+                    "parent_id": "image"
+                },
+                {
+                    "width": 89.84375,
+                    "height": 100.625,
+                    "x": 763.75,
+                    "y": 280.46875,
+                    "confidence": 0.9426290988922119,
+                    "class_id": 4,
+                    "class": "735745763063",
+                    "detection_id": "b4784af7-bcef-4380-a6b2-29ed567a77ab",
+                    "parent_id": "image"
+                },
+                {
+                    "width": 67.2265625,
+                    "height": 31.85546875,
+                    "x": 528.125,
+                    "y": 414.375,
+                    "confidence": 0.9338394999504089,
+                    "class_id": 13,
+                    "class": "X004BQ2FAD",
+                    "detection_id": "f4c4f731-27f5-4665-9a3b-90fd4205350a",
+                    "parent_id": "image"
+                }
+            ]
+        }
+    }
+]

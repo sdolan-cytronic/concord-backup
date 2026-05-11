@@ -1,0 +1,33 @@
+flowchart LR
+  API[api_node]
+  PICK[picker]
+  BPS[best_pick_server]
+  DET[detection_server]
+  RS[robot_server]
+  CAL[camera_extrinsics_calibrator]
+  DASH[Dashboard/external]
+
+  API -- "/pick (LineItem)" --> PICK
+  DASH -- "/picker/reset (Trigger)" --> PICK
+  DASH -- "/picker/status (Trigger)" --> PICK
+
+  PICK -- "/get_best_pick (BestPick)" --> BPS
+  BPS -- "/get_detections (DetectedObjects)" --> DET
+  DASH -- "/get_detections (DetectedObjects)" --> DET
+
+  PICK -- "/robot_arm_move_from_home_to_bin_pick" --> RS
+  PICK -- "/robot_arm_move_from_bin_thru_home_to_tote" --> RS
+  PICK -- "/robot_arm_move_from_tote_thru_home_to_pick_from_bin" --> RS
+  PICK -- "/robot_arm_move_from_home_to_tote" --> RS
+  PICK -- "/robot_jog_relative" --> RS
+  PICK -- "/robot_arm_drop_item" --> RS
+  PICK -- "/robot_arm_drop_item_into_autobagger" --> RS
+  PICK -- "/robot_arm_move_from_bin_to_home_position" --> RS
+  PICK -- "/robot_arm_move_from_tote_to_home_position" --> RS
+  PICK -- "/robot_arm_cycle_autobagger" --> RS
+  PICK -- "/suction_on /suction_off" --> RS
+
+  DASH -- "/move_robot (legacy)" --> RS
+  DASH -- "/robot_move_pose_absolute" --> RS
+
+  CAL -- "/robot_move_pose_absolute" --> RS

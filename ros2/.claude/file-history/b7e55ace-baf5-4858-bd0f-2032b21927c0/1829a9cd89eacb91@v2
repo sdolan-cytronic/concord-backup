@@ -1,0 +1,49 @@
+# RealSense D415 USB 3.0 Fix
+
+## Problem
+
+The Intel RealSense D415 (8086:0ad3) occasionally enumerates at USB 2.0 (480 Mbps)
+instead of USB 3.0 (5000 Mbps) on the AZW EQ mini PC. This is caused by USB
+autosuspend power-cycling the device, which can trigger a fallback to the USB 2.0
+companion bus.
+
+## Machine
+
+- **System:** AZW EQ (Intel Alder Lake-P)
+- **USB-C port:** Wired to PCH xHCI controller (`00:14.0`), Bus 3 (USB 2.0) / Bus 4 (USB 3.0)
+- **Thunderbolt controller** (`00:0d.0`): Bus 1 / Bus 2 — not used by the USB-C port
+
+## What the fix does
+
+### 1. udev rule (`/etc/udev/rules.d/99-realsense-usb3.rules`)
+
+- Disables USB autosuspend for the D415 on plug-in (`power/autosuspend=-1`, `power/control=on`)
+- If the camera enumerates at 480 Mbps (USB 2.0 bus), automatically deauthorizes and
+  reauthorizes the device to force re-enumeration at SuperSpeed on the USB 3.0 bus
+
+### 2. Kernel parameter (`usbcore.autosuspend=-1`)
+
+- Added to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`
+- Globally disables USB autosuspend at boot for all devices
+
+## How to verify
+
+```bash
+# Should show RealSense on Bus 04 at 5000M
+lsusb -t | grep -A5 "Bus 04"
+
+# Should show -1 (disabled)
+cat /sys/module/usbcore/parameters/autosuspend
+
+# Should show "on" (no autosuspend)
+cat /sys/bus/usb/devices/4-2/power/control
+```
+
+## How to apply
+
+```bash
+sudo bash fix-realsense-usb3.sh
+```
+
+Reboot for the GRUB kernel parameter to take effect. The udev rule and runtime
+settings apply immediately.

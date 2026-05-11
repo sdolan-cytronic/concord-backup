@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""
+Pick recorder node — captures all data for each pick attempt and uploads
+to the training/upload server for later review and ML training.
+
+Listens passively to topics (no effect on pick operation). Detects pick
+boundaries via state machine transitions:
+  - START:   state 6 (first pick) or 28 (subsequent pick)
+  - SUCCESS: state 20 (item dropped in tote)
+  - FAIL:    state 15 (bad grip at bin) or 21 (lost item in transit)
+
+Each completed pick bundle is POSTed to the upload server as multipart.
+
+Subscribes:
+  /line_item_state_machine_num          Int32
+  /line_item_state_machine_state        String
+  /detection_server/observation         DetectionObservation
+  /best_pick_server/observation         BestPickObservation
+  /suction_grasp_quality                GripQuality
+  /robot_moving                         Bool
+  /vacuum_on                            Bool
+  /bin_present                          Bool
+  /robot_tcp_pose                       PoseStamped
+
+Publishes:
+  ~/status                              String  (JSON)
+"""
+
+import io
+import json
+import socket
+import time
+
+import cv2
+import numpy as np
+import requests
+import rclpy
+from cv_bridge import CvBridge
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+
+from geometry_msgs.msg import PoseStamped
+from sensor_msgs.msg import Image
+from std_msgs.msg import Bool, Int32, String
+
+try:
+    from cypick_msgs.msg import DetectionObservation, BestPickObservation, GripQuality
+    _HAS_MSGS = True
+except ImportError:
+    _HAS_MSGS = False
+
+
+# State constants (mirrors line_item.py)
+_PICK_START_STATES = {6, 28}       # first pick / subsequent pick
+_PICK_SUCCESS_STATE = 20           # item dropped in tote
+_PICK_FAIL_STATES = {15, 21}      # bad grip / lost in transit
+_PICK_END_STATES = {20, 15, 21}
+
+
+class PickRecorder(Node):
+
+    def __init__(self):
+        super().__init__('pick_recorder')
+        from cypick.version import log_version_banner
+        log_version_banner(self)
+
+        # --- ROS 2 parameters ---
+        def _p(name, default):
+            self.declare_parameter(name, default)
+            return self.get_parameter(name).value
+
+        self.upload_url = _p('pick_recorder.upload_url', 'http://localhost:9090/api/pick')
+        self.enabled = _p('pick_recorder.enabled', True)
+        self.upload_timeout = _p('pick_recorder.upload_timeout_sec', 15.0)
+        self.machine_id = _p('pick_recorder.machine_id', socket.gethostname())
+
+        # --- State ---
+        self.bridge = CvBridge()
+        self.recording = False
+        self.current_pick = None
+        self.total_recorded = 0
+        self.total_success = 0
+        self.total_fail = 0
+        self.last_upload_status = ''
+
+        # Latest topic values (always cached)
+        self._last_state_num = -1
+        self._last_observation = None       # DetectionObservation
+        self._last_best_pick_obs = None     # BestPickObservation
+        self._last_grip = None
+        self._last_tcp_pose = None
+        self._last_vacuum = None
+
+        # --- QoS ---
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST, depth=1,
+        )
+
+        # --- Subscriptions ---
+        self.create_subscription(Int32, '/line_item_state_machine_num',
+                                 self._on_state_num, 10)
+        self.create_subscription(String, '/line_item_state_machine_state',
+                                 self._on_state_str, 10)
+        self.create_subscription(Bool, '/robot_moving',
+                                 lambda m: setattr(self, '_last_robot_moving', m.data), 10)
+        self.create_subscription(Bool, '/vacuum_on',
+                                 lambda m: setattr(self, '_last_vacuum', m.data), 10)
+        self.create_subscription(Bool, '/bin_present',
+                                 lambda m: setattr(self, '_last_bin_present', m.data), 10)
+        self.create_subscription(PoseStamped, '/robot_tcp_pose',
+                                 self._on_tcp_pose, qos)
+
+        if _HAS_MSGS:
+            self.create_subscription(DetectionObservation,
+                                     '/detection_server/observation',
+                                     self._on_observation, qos)
+            self.create_subscription(GripQuality, '/suction_grasp_quality',
+                                     self._on_grip, 10)
+            # BestPickObservation may not be actively published yet
+            self.create_subscription(BestPickObservation,
+                                     '/best_pick_server/observation',
+                                     self._on_best_pick_obs, qos)
+
+        # --- Status publisher ---
+        self.status_pub = self.create_publisher(String, '~/status', 10)
+        self.create_timer(1.0, self._publish_status)
+
+        self.get_logger().info(
+            f'Pick recorder ready (enabled={self.enabled}, '
+            f'upload_url={self.upload_url})')
+
+    # ================================================================
+    # Topic callbacks
+    # ================================================================
+    def _on_state_num(self, msg):
+        new_state = msg.data
+        if new_state == self._last_state_num:
+            return
+        old_state = self._last_state_num
+        self._last_state_num = new_state
+
+        if not self.enabled:
+            return
+
+        # Log state transitions during a pick
+        if self.recording and self.current_pick is not None:
+            self.current_pick['state_log'].append({
+                'time': time.time(),
+                'from': old_state,
+                'to': new_state,
+            })
+
+        # Detect pick boundaries
+        if new_state in _PICK_START_STATES and not self.recording:
+            self._start_recording()
+        elif new_state in _PICK_END_STATES and self.recording:
+            outcome = 'success' if new_state == _PICK_SUCCESS_STATE else 'fail'
+            self._end_recording(outcome)
+
+    def _on_state_str(self, msg):
+        if self.recording and self.current_pick is not None:
+            self.current_pick['last_state_str'] = msg.data
+
+    def _on_observation(self, msg):
+        self._last_observation = msg
+        # If recording, snapshot the detection at the moment it arrives
+        if self.recording and self.current_pick is not None:
+            self._snapshot_detection(msg)
+
+    def _on_best_pick_obs(self, msg):
+        self._last_best_pick_obs = msg
+
+    def _on_grip(self, msg):
+        self._last_grip = msg.quality
+        if self.recording and self.current_pick is not None:
+            self.current_pick['grip_events'].append({
+                'time': time.time(),
+                'quality': int(msg.quality),
+            })
+
+    def _on_tcp_pose(self, msg):
+        p = msg.pose.position
+        self._last_tcp_pose = {'x': p.x, 'y': p.y, 'z': p.z}
+        if self.recording and self.current_pick is not None:
+            self.current_pick['tcp_log'].append({
+                'time': time.time(),
+                'x': p.x, 'y': p.y, 'z': p.z,
+            })
+
+    # ================================================================
+    # Recording lifecycle
+    # ================================================================
+    def _start_recording(self):
+        self.recording = True
+        self.current_pick = {
+            'start_time': time.time(),
+            'start_iso': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'machine_id': self.machine_id,
+            'machine_ip': self._get_ip(),
+            'state_log': [],
+            'grip_events': [],
+            'tcp_log': [],
+            'detections': [],
+            'color_image': None,       # raw ROS Image msg
+            'depth_image': None,       # raw ROS Image msg
+            'intrinsics': None,
+            'last_state_str': '',
+            'outcome': None,
+        }
+        self.get_logger().info('Pick recording STARTED')
+
+    def _snapshot_detection(self, obs_msg):
+        """Capture detection data + images from observation message."""
+        pick = self.current_pick
+        if pick is None:
+            return
+
+        # Save images (keep latest)
+        if obs_msg.color_image.width > 0:
+            pick['color_image'] = obs_msg.color_image
+
+        # Save detections as dicts
+        dets = []
+        for d in obs_msg.detections:
+            dets.append({
+                'class_id': d.class_id,
+                'confidence': float(d.confidence),
+                'rect_x': int(d.rect_x), 'rect_y': int(d.rect_y),
+                'rect_width': int(d.rect_width), 'rect_height': int(d.rect_height),
+                'base_x': float(d.base_x), 'base_y': float(d.base_y),
+                'base_z': float(d.base_z),
+                'physical_width': float(d.physical_width),
+                'physical_height': float(d.physical_height),
+                'flatness_score': float(d.flatness_score),
+                'normal_score': float(d.normal_score),
+                'depth': float(d.depth),
+            })
+        pick['detections'] = dets
+
+    def _end_recording(self, outcome):
+        self.recording = False
+        pick = self.current_pick
+        if pick is None:
+            return
+
+        pick['outcome'] = outcome
+        pick['end_time'] = time.time()
+        pick['duration_sec'] = round(pick['end_time'] - pick['start_time'], 2)
+
+        self.total_recorded += 1
+        if outcome == 'success':
+            self.total_success += 1
+        else:
+            self.total_fail += 1
+
+        self.get_logger().info(
+            f'Pick recording ENDED: {outcome} '
+            f'({pick["duration_sec"]}s, {len(pick["detections"])} detections)')
+
+        # Upload in-line (blocking but picks are seconds apart)
+        self._upload_pick(pick)
+        self.current_pick = None
+
+    # ================================================================
+    # Upload
+    # ================================================================
+    def _upload_pick(self, pick):
+        try:
+            files = {}
+
+            # Encode color image
+            if pick['color_image'] is not None:
+                try:
+                    color_cv = self.bridge.imgmsg_to_cv2(pick['color_image'], 'bgr8')
+                    _, color_png = cv2.imencode('.png', color_cv)
+                    files['color'] = ('color.png',
+                                      io.BytesIO(color_png.tobytes()),
+                                      'image/png')
+                except Exception as e:
+                    self.get_logger().warn(f'Could not encode color image: {e}')
+
+            # Encode depth image
+            if pick.get('depth_image') is not None:
+                try:
+                    depth_cv = self.bridge.imgmsg_to_cv2(pick['depth_image'], 'passthrough')
+                    _, depth_png = cv2.imencode('.png', depth_cv)
+                    files['depth'] = ('depth.png',
+                                      io.BytesIO(depth_png.tobytes()),
+                                      'image/png')
+                except Exception as e:
+                    self.get_logger().warn(f'Could not encode depth image: {e}')
+
+            # Build metadata (everything except raw images)
+            metadata = {
+                'type': 'pick',
+                'start_time': pick['start_time'],
+                'start_iso': pick['start_iso'],
+                'end_time': pick['end_time'],
+                'duration_sec': pick['duration_sec'],
+                'outcome': pick['outcome'],
+                'machine_id': pick['machine_id'],
+                'machine_ip': pick['machine_ip'],
+                'detections': pick['detections'],
+                'grip_events': pick['grip_events'],
+                'state_log': pick['state_log'],
+                'tcp_log': pick['tcp_log'],
+                'last_state_str': pick['last_state_str'],
+            }
+
+            data = {'metadata': json.dumps(metadata)}
+
+            resp = requests.post(
+                self.upload_url,
+                files=files if files else None,
+                data=data,
+                timeout=self.upload_timeout,
+            )
+
+            if resp.status_code == 200:
+                self.last_upload_status = f'OK #{self.total_recorded} ({pick["outcome"]})'
+                self.get_logger().info(f'Pick upload #{self.total_recorded} succeeded')
+            else:
+                self.last_upload_status = f'HTTP {resp.status_code}'
+                self.get_logger().error(f'Pick upload failed: {resp.status_code} {resp.text[:200]}')
+
+        except requests.exceptions.ConnectionError:
+            self.last_upload_status = f'Connection refused'
+            self.get_logger().error(f'Pick upload failed: connection refused ({self.upload_url})')
+        except Exception as e:
+            self.last_upload_status = f'Error: {str(e)[:80]}'
+            self.get_logger().error(f'Pick upload error: {e}')
+
+    # ================================================================
+    # Helpers
+    # ================================================================
+    def _publish_status(self):
+        status = {
+            'enabled': self.enabled,
+            'recording': self.recording,
+            'total_recorded': self.total_recorded,
+            'total_success': self.total_success,
+            'total_fail': self.total_fail,
+            'last_upload': self.last_upload_status,
+            'upload_url': self.upload_url,
+        }
+        self.status_pub.publish(String(data=json.dumps(status)))
+
+    def _get_ip(self):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(('8.8.8.8', 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except Exception:
+            return '0.0.0.0'
+
+
+def main(args=None):
+    from cypick.singleton import acquire_lock
+    acquire_lock('pick_recorder')
+    rclpy.init(args=args)
+    node = PickRecorder()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,62 @@
+robot_ip: "192.168.203.105"
+max_acc: 0.90
+max_vel: 2.00
+approach_height: 0.03
+pick_suction_on_get_grip_delay_time: 0.2
+drop_suction_off_delay_time: 0.1
+drop_height: 0.05
+
+end_effector_width: 0.050
+
+#max PIO port (bin) reach limits (x,y,z) in robot base frame coordinates (meters)
+x_min_limit: -0.273
+x_max_limit: 0.269
+y_min_limit: 0.424
+y_max_limit: 0.742
+ceiling: 0.23
+floor: -0.204
+
+#max tote reach limits (x,y,z) in robot base frame coordinates (meters)
+tote_x_min_limit: -0.266
+tote_x_max_limit: 0.268
+tote_y_min_limit: -0.1
+tote_y_max_limit: 0.73
+tote_z_max_limit: 1.9
+tote_z_min_limit: -0.266
+
+sleep_time: 0.2
+return_pose:
+  x: 0.371
+  y: -0.226
+  z: 0.106
+home_pose:
+  x: 0.325
+  y: 0.344
+  z: 0.439
+safe_high_bin_center_pose:
+  x: 0.017
+  y: 0.494
+  z: 0.439
+
+safe_high_outside_port_diagonal_to_tote_pose:
+  x: 0.345
+  y: 0.344
+  z: 0.238
+destination_tote_pose:
+  x: 0.391
+  y: -0.226
+  z: 0.158
+
+# Search parameters
+max_penetration_depth: 0.03
+search_step_size: 0.005
+search_velocity: 0.03
+
+size_gate_units: "mm"
+size_gate_tolerance_pct: 12.5
+
+# Default tool orientation (radians)
+default_orientation:
+  rx: -3.14159
+  ry: -0.265
+  rz: 0.0

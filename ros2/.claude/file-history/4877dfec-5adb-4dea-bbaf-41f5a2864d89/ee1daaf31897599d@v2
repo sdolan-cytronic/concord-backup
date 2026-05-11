@@ -1,0 +1,13 @@
+---
+name: Autobag service port layout
+description: TCP ports for the autobag web/dashboard/operator/rosbridge stack on the cypick workstation
+type: reference
+originSessionId: 4877dfec-5adb-4dea-bbaf-41f5a2864d89
+---
+Ports exposed by the running autobag stack on the local workstation:
+
+- **8080** — robocanvas web dashboard (`python3 ~/robocanvas/server.py`, launched at the end of `start_background.sh`). Main operator/dev UI.
+- **5000** — `api_node` Flask gateway. Serves the shop-floor operator page at `GET /operator` (→ `/home/ros2/autobag/web/operator.html`) and the `/api/operator/status`, `/api/line_item`, `/api/robot/lifecycle/<action>` endpoints consumed by the WMS and the operator HTML.
+- **9090** — rosbridge websocket (rosbridge_server).
+
+The two HTML UIs are distinct: 8080 is the rich dashboard; 5000 is the minimal operator console with Cold Start / Power Off / line-item controls.

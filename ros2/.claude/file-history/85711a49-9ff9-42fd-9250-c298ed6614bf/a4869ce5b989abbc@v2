@@ -1,0 +1,8 @@
+- [Transform calibration ignores rotation](feedback_transform_rotation.md) — autobag ArUco/camera transform: only X/Y/Z matter, never validate rotation
+- [Autobag project ROS2 setup](project_autobag.md) — domain id 1, no UR driver, marker is 33.5mm, see SESSION_NOTES_2026-04-07.md
+- [Autobag depth/Z calibration debug](project_autobag_depth_debug.md) — paused 2026-04-07: ~42mm Z bias on bin items; user driving robot to floor to verify next
+- [Parameter live-update policy](feedback_param_liveness.md) — robot_ip NOT live; approach_height, grip/drop delays SHOULD be live
+- [Detection server blocking fix](project_detection_blocking_fix.md) — TODO: move Roboflow inference off executor thread to prevent hangs
+- [No dark mode UIs](feedback_no_dark_mode.md) — always use light backgrounds on web UIs, never dark themes
+- [robot_server live path is C++](project_robot_server_live.md) — live node is cypick_robot_server (C++); Python cypick/robot_server.py is reference-only
+- [Inference server architecture](project_inference_server.md) — cypick-01..09-addison post to inference-01-addison (10.64.17.233) running the intel program; repos intel-server (Python), intel (C++)

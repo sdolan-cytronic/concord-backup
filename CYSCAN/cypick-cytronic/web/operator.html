@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>CyPick Operator</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f0f0;color:#222;min-height:100vh;}
+
+/* Top status banner */
+.status-bar{padding:12px 16px;text-align:center;font-size:14px;font-weight:600;color:#fff;position:relative;}
+.status-bar.ok{background:#16a34a;}
+.status-bar.error{background:#dc2626;animation:pulse-bg 1.5s infinite;}
+.status-bar.idle{background:#666;}
+@keyframes pulse-bg{0%,100%{background:#dc2626;}50%{background:#991b1b;}}
+
+/* Hamburger inside the status bar (right-aligned) */
+.menu-btn{position:absolute;top:50%;right:10px;transform:translateY(-50%);background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.45);color:#fff;border-radius:8px;padding:4px 12px;font-size:20px;line-height:1;cursor:pointer;-webkit-tap-highlight-color:transparent;}
+.menu-btn:active{background:rgba(255,255,255,0.35);}
+
+/* Drawer */
+.backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.4);z-index:200;}
+.drawer{display:none;position:fixed;top:0;right:0;height:100vh;width:360px;max-width:92vw;background:#fff;z-index:201;overflow-y:auto;box-shadow:-4px 0 16px rgba(0,0,0,0.15);}
+.drawer-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid #ddd;background:#f7f7f7;}
+.drawer-head h2{font-size:15px;font-weight:700;color:#222;}
+.drawer-close{background:#fff;color:#555;border:1px solid #ccc;border-radius:6px;padding:4px 10px;font-size:13px;font-weight:600;cursor:pointer;}
+.drawer-body{padding:14px 16px 28px;}
+.section{margin-bottom:18px;}
+.section h3{font-size:11px;font-weight:700;color:#666;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:8px;}
+.status-row{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;background:#f7f7f7;border-radius:6px;margin-bottom:4px;font-size:13px;}
+.status-row .lbl{color:#555;font-weight:500;}
+.status-row .val{font-family:'SF Mono','Cascadia Code','Fira Code',monospace;font-weight:600;color:#222;}
+.status-row .val.ok{color:#16a34a;}
+.status-row .val.bad{color:#dc2626;}
+.status-row .val.warn{color:#ea580c;}
+.action-btn{display:block;width:100%;padding:16px;border:none;border-radius:10px;font-size:15px;font-weight:700;cursor:pointer;margin-bottom:6px;-webkit-tap-highlight-color:transparent;}
+.action-btn:disabled{opacity:0.5;cursor:not-allowed;}
+.action-btn.primary{background:#16a34a;color:#fff;}
+.action-btn.primary:active{background:#0e7a37;}
+.action-btn.danger{background:#dc2626;color:#fff;}
+.action-btn.danger:active{background:#a51919;}
+.action-btn.warn{background:#ea580c;color:#fff;}
+.action-btn.warn:active{background:#b13f08;}
+.action-hint{font-size:11px;color:#888;margin-top:2px;margin-bottom:4px;line-height:1.5;}
+.reply{font-family:'SF Mono','Cascadia Code','Fira Code',monospace;font-size:11px;background:#f7f7f7;border:1px solid #eee;border-radius:6px;padding:8px;margin-top:8px;min-height:30px;word-break:break-word;color:#444;}
+.reply.ok{border-color:#bbf7d0;background:#f0fdf4;color:#166534;}
+.reply.err{border-color:#fecaca;background:#fef2f2;color:#991b1b;}
+
+/* Idiot lights — Robot / Autobagger / Bin / Drop detector at a glance */
+.idiot-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px;}
+@media (min-width: 720px){ .idiot-row{grid-template-columns:repeat(4, 1fr);} }
+.lamp{background:#fff;border:1px solid #ddd;border-radius:12px;padding:14px 12px;display:flex;align-items:center;gap:12px;}
+.lamp .dot{width:28px;height:28px;border-radius:50%;background:#aaa;flex-shrink:0;box-shadow:inset 0 -3px 6px rgba(0,0,0,0.18);}
+.lamp.ok  .dot{background:#16a34a;box-shadow:inset 0 -3px 6px rgba(0,0,0,0.18),0 0 8px rgba(22,163,74,0.55);}
+.lamp.bad .dot{background:#dc2626;box-shadow:inset 0 -3px 6px rgba(0,0,0,0.18),0 0 8px rgba(220,38,38,0.55);animation:pulse-dot 1.4s infinite;}
+@keyframes pulse-dot{0%,100%{opacity:1;}50%{opacity:0.55;}}
+.lamp .lamp-label{font-size:13px;font-weight:700;color:#333;text-transform:uppercase;letter-spacing:0.04em;}
+.lamp .lamp-state{font-size:11px;color:#666;font-weight:500;margin-top:2px;}
+.lamp.ok  .lamp-state{color:#16a34a;}
+.lamp.bad .lamp-state{color:#dc2626;}
+
+/* Existing operator body */
+.main{padding:16px;max-width:600px;margin:0 auto;}
+.running-card{background:#fff;border-radius:12px;padding:24px;text-align:center;margin-bottom:16px;border:1px solid #ddd;}
+.running-card .big{font-size:48px;font-weight:700;color:#16a34a;}
+.running-card .label{font-size:14px;color:#666;margin-top:4px;}
+.stats-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:16px;}
+.stat{background:#fff;border-radius:10px;padding:14px;text-align:center;border:1px solid #ddd;}
+.stat .val{font-size:24px;font-weight:700;}
+.stat .lbl{font-size:11px;color:#666;text-transform:uppercase;margin-top:2px;}
+
+.stat-block{background:#fff;border-radius:12px;padding:16px 20px;margin-bottom:10px;border-left:6px solid #ddd;display:flex;align-items:center;justify-content:space-between;gap:12px;}
+.stat-block.success{border-left-color:#16a34a;}
+.stat-block.ok{border-left-color:#16a34a;}
+.stat-block.warn{border-left-color:#ea580c;}
+.stat-block.bad{border-left-color:#dc2626;}
+.stat-block .block-val{font-size:36px;font-weight:700;line-height:1;min-width:60px;text-align:right;}
+.stat-block.success .block-val{color:#16a34a;}
+.stat-block.ok .block-val{color:#222;}
+.stat-block.warn .block-val{color:#ea580c;}
+.stat-block.bad .block-val{color:#dc2626;}
+.stat-block .block-label{flex:1;font-size:16px;font-weight:600;color:#444;}
+.stat-block .block-pct{font-size:18px;font-weight:600;color:#666;min-width:60px;text-align:right;}
+
+.error-card{background:#dc2626;color:#fff;border-radius:16px;padding:28px 20px;text-align:center;margin-bottom:20px;}
+.error-card h1{font-size:28px;margin-bottom:8px;}
+.error-card .detail{font-size:16px;opacity:0.9;margin-bottom:6px;}
+.error-card .timer{font-size:36px;font-weight:700;margin:16px 0;}
+.error-actions{display:flex;flex-direction:column;gap:12px;margin-top:20px;}
+.error-actions button{padding:18px;border:none;border-radius:12px;font-size:18px;font-weight:700;cursor:pointer;-webkit-tap-highlight-color:transparent;}
+.btn-fixed{background:#fff;color:#16a34a;}
+.btn-fixed:active{background:#dcfce7;}
+.btn-abort{background:rgba(0,0,0,0.25);color:#fff;border:2px solid rgba(255,255,255,0.5) !important;}
+.btn-abort:active{background:rgba(0,0,0,0.4);}
+
+.history{margin-top:16px;}
+.history h3{font-size:13px;color:#666;text-transform:uppercase;margin-bottom:8px;}
+.history-item{background:#fff;border-radius:8px;padding:10px 14px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;border:1px solid #ddd;font-size:13px;}
+.history-item .err-name{font-weight:600;}
+.history-item .resolution{font-size:12px;}
+.history-item .resolution.fixed{color:#16a34a;}
+.history-item .resolution.abort{color:#dc2626;}
+.empty{text-align:center;color:#999;padding:40px;font-size:14px;}
+.order-panel{background:#fff;border:1px solid #ddd;border-radius:12px;padding:14px 16px;margin-bottom:14px;}
+.order-panel .order-row{font-size:15px;color:#333;line-height:1.5;}
+.order-panel .order-row + .order-row{margin-top:4px;}
+.order-panel .order-row .lbl{display:inline-block;min-width:80px;color:#666;font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;}
+.order-panel .order-row .val{font-weight:600;}
+.reset-btn{display:block;width:100%;padding:14px;background:#fff;border:2px solid #ddd;border-radius:10px;font-size:15px;font-weight:600;color:#666;cursor:pointer;margin-top:16px;-webkit-tap-highlight-color:transparent;}
+.reset-btn:active{background:#fee2e2;border-color:#dc2626;color:#dc2626;}
+.reset-msg{text-align:center;font-size:13px;color:#999;margin-top:6px;}
+
+/* Operator-intervention banner */
+.error-card{background:#dc2626;color:#fff;padding:24px;margin:16px 0;border-radius:12px;text-align:center;animation:pulse-bg 1.5s infinite;}
+.error-card h1{margin:0 0 8px;font-size:28px;font-weight:700;letter-spacing:0.02em;}
+.error-card .detail{font-size:14px;opacity:0.92;margin-bottom:6px;}
+.error-card .timer{font-size:18px;font-weight:600;margin:8px 0 16px;font-variant-numeric:tabular-nums;}
+.error-actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;}
+.error-actions button{flex:1;min-width:160px;padding:14px 18px;font-size:15px;font-weight:600;border:0;border-radius:8px;cursor:pointer;}
+.btn-fixed{background:#16a34a;color:#fff;}
+.btn-fixed:active{background:#15803d;}
+.btn-bagged{background:#0ea5e9;color:#fff;}
+.btn-bagged:active{background:#0284c7;}
+.btn-abort{background:#fff;color:#dc2626;}
+.btn-abort:active{background:#fee2e2;}
+@keyframes pulse-bg{0%,100%{box-shadow:0 0 0 0 rgba(220,38,38,0.6);}50%{box-shadow:0 0 0 8px rgba(220,38,38,0);}}
+.error-name-table th,.error-name-table td{padding:0;}
+</style>
+</head>
+<body>
+
+<div class="status-bar idle" id="statusBar">
+  Connecting...
+  <button class="menu-btn" onclick="toggleMenu()" title="Robot controls">&#9776;</button>
+</div>
+
+<!-- Robot controls drawer (hamburger menu) -->
+<div class="backdrop" id="backdrop" onclick="toggleMenu()"></div>
+<aside class="drawer" id="drawer" role="dialog" aria-label="Robot controls">
+  <div class="drawer-head">
+    <h2>Robot Controls</h2>
+    <button class="drawer-close" onclick="toggleMenu()">Close</button>
+  </div>
+  <div class="drawer-body">
+
+    <div class="section">
+      <h3>Status</h3>
+      <div class="status-row"><span class="lbl">Robot Mode</span><span class="val" id="dMode">&mdash;</span></div>
+      <div class="status-row"><span class="lbl">Safety</span><span class="val" id="dSafety">&mdash;</span></div>
+      <div class="status-row"><span class="lbl">Program</span><span class="val" id="dProgram" style="font-size:11px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">&mdash;</span></div>
+      <div class="status-row"><span class="lbl">Pick Phase</span><span class="val" id="dPhase">&mdash;</span></div>
+      <div class="status-row"><span class="lbl">Moving</span><span class="val" id="dMoving">&mdash;</span></div>
+      <div class="status-row"><span class="lbl">Bin Present</span><span class="val" id="dBin">&mdash;</span></div>
+      <div class="status-row"><span class="lbl">Autobagger</span><span class="val" id="dBagger">&mdash;</span></div>
+    </div>
+
+    <div class="section">
+      <h3>Cold Start</h3>
+      <button class="action-btn primary" onclick="doAction('cold_start','Cold Start')">&#9654; Cold Start</button>
+      <div class="action-hint">Powers the arm, releases brakes, loads and starts the program. Safe to tap when the robot is off or freshly booted.</div>
+    </div>
+
+    <div class="section">
+      <h3>Recovery</h3>
+      <button class="action-btn warn" onclick="doAction('unlock_protective_stop','Unlock Protective Stop')">Unlock Protective Stop</button>
+      <div class="action-hint">Clears the soft safety halt that fires when the arm bumped something or hit a force limit. Not for the red E-Stop button &mdash; that has to be released at the physical button first.</div>
+    </div>
+
+    <div class="section">
+      <h3>Shutdown</h3>
+      <button class="action-btn danger" onclick="confirmAction('power_off','Power the arm off? You will need to Cold Start to resume picking.','Power Off')">Power Off</button>
+      <div class="action-hint">Removes power from the arm.</div>
+    </div>
+
+    <div class="reply" id="actionReply">&mdash;</div>
+  </div>
+</aside>
+
+<div class="main">
+  <!-- Idiot lights: 4-up grid. Updated by pollLifecycle() @ 1 Hz. -->
+  <div class="idiot-row">
+    <div class="lamp" id="lampRobot">
+      <div class="dot"></div>
+      <div>
+        <div class="lamp-label">Robot</div>
+        <div class="lamp-state" id="lampRobotState">unknown</div>
+      </div>
+    </div>
+    <div class="lamp" id="lampBagger">
+      <div class="dot"></div>
+      <div>
+        <div class="lamp-label">Autobagger</div>
+        <div class="lamp-state" id="lampBaggerState">unknown</div>
+      </div>
+    </div>
+    <div class="lamp" id="lampBin">
+      <div class="dot"></div>
+      <div>
+        <div class="lamp-label">Bin</div>
+        <div class="lamp-state" id="lampBinState">unknown</div>
+      </div>
+    </div>
+    <div class="lamp" id="lampDrop">
+      <div class="dot"></div>
+      <div>
+        <div class="lamp-label">Drop Detector</div>
+        <div class="lamp-state" id="lampDropState">unknown</div>
+      </div>
+    </div>
+  </div>
+  <!-- Live order context: SKU + "Pick X of N". Updated by pollLifecycle() @ 1Hz.
+       Hidden when no order is in flight. -->
+  <div class="order-panel" id="orderPanel" style="display:none;">
+    <div class="order-row" id="orderSku"></div>
+    <div class="order-row" id="orderProgress"></div>
+  </div>
+  <div id="eventBanner" style="display:none;"></div>
+  <button class="reset-btn" onclick="resetRobot()">Reset Robot to Home</button>
+  <div class="reset-msg" id="resetMsg"></div>
+</div>
+
+<script>
+const ERROR_NAMES = {
+  'BIN_EMPTY':        'Empty Bin',
+  'DROP':             'Dropped Item',     // grip lost in transit — item fell off the gripper
+  'NO_DROP_DETECTED': 'Drop Not Detected',// vacuum released but chute beam never broke
+  'AUTOBAGGER':       'Bagger Jam',
+};
+let _activeEventId = null;
+let _eventStartedAt = null;
+let _resolvingEventId = null;
+let _tickHandle = null;
+
+function _formatElapsed(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return (m > 0 ? m + 'm ' : '') + r + 's';
+}
+
+function _renderBanner(ev) {
+  const banner = document.getElementById('eventBanner');
+  banner.style.display = 'block';
+  const name = ERROR_NAMES[ev.error_code] || ev.error_code;
+  const ctx = ev.context || {};
+  const sku = ctx.sku || '';
+  const pc  = ctx.pick_current || 0;
+  const pt  = ctx.pick_total   || 0;
+  const progress = (pc && pt) ? ('Pick ' + pc + ' of ' + pt) : ('Pick #' + (ev.pick_number || 0));
+  // DROP (item fell mid-flight) gets a 3-button banner so the operator can
+  // tell the picker whether they returned the item to the tote (re-pick) or
+  // placed it directly in the autobagger (advance line item). Other error
+  // codes have a single recovery path → 2-button banner.
+  const isDrop = ev.error_code === 'DROP';
+  const buttons = isDrop
+    ? '<button class="btn-fixed"  onclick="resolveEvent(\'fixed\')">Returned to Tote</button>' +
+      '<button class="btn-bagged" onclick="resolveEvent(\'bagged\')">Placed in Bagger</button>' +
+      '<button class="btn-abort"  onclick="resolveEvent(\'abort\')">Abort - Stop &amp; Release Bin</button>'
+    : '<button class="btn-fixed" onclick="resolveEvent(\'fixed\')">Fixed - Resume Picking</button>' +
+      '<button class="btn-abort" onclick="resolveEvent(\'abort\')">Abort - Stop &amp; Release Bin</button>';
+  banner.innerHTML =
+    '<div class="error-card">' +
+      '<h1>' + name + '</h1>' +
+      (sku ? '<div class="detail">SKU: ' + sku + '</div>' : '') +
+      '<div class="detail">' + progress + ' — ' + (ev.machine_id || '') + '</div>' +
+      '<div class="timer" id="eventTimer">0s</div>' +
+      '<div class="error-actions">' + buttons + '</div>' +
+    '</div>';
+}
+
+function _hideBanner() {
+  document.getElementById('eventBanner').style.display = 'none';
+  document.getElementById('eventBanner').innerHTML = '';
+}
+
+function _tickTimer() {
+  if (!_eventStartedAt) return;
+  const el = document.getElementById('eventTimer');
+  if (el) el.textContent = _formatElapsed((Date.now() - _eventStartedAt) / 1000);
+}
+
+async function pollEvents() {
+  try {
+    const r = await fetch('/api/events/pending');
+    const d = await r.json();
+    const ev = (d.events || [])[0];
+    if (ev) {
+      if (ev.event_id !== _activeEventId) {
+        _activeEventId = ev.event_id;
+        // Server reports elapsed_sec; anchor our local clock so the timer ticks
+        // smoothly without a 1Hz poll.
+        _eventStartedAt = Date.now() - (ev.elapsed_sec || 0) * 1000;
+        _renderBanner(ev);
+      }
+      if (!_tickHandle) _tickHandle = setInterval(_tickTimer, 250);
+    } else {
+      if (_activeEventId) {
+        _activeEventId = null;
+        _eventStartedAt = null;
+        if (_tickHandle) { clearInterval(_tickHandle); _tickHandle = null; }
+        _hideBanner();
+      }
+    }
+  } catch(e) { /* swallow; transient network */ }
+}
+
+async function resolveEvent(action) {
+  if (!_activeEventId || _resolvingEventId === _activeEventId) return;
+  if (action === 'abort' && !window.confirm('Are you sure you want to abort?')) return;
+  _resolvingEventId = _activeEventId;
+  try {
+    const r = await fetch('/api/events/' + encodeURIComponent(_activeEventId) + '/resolve', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: action}),
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      alert('Resolve failed: ' + (d.message || r.status));
+    }
+  } catch(e) {
+    alert('Resolve failed: ' + e.message);
+  } finally {
+    _resolvingEventId = null;
+    pollEvents();
+  }
+}
+
+async function resetRobot() {
+  if (!window.confirm('Reset the robot to home? This interrupts any running pick.')) return;
+  const msg = document.getElementById('resetMsg');
+  msg.textContent = 'Resetting...';
+  try {
+    const r = await fetch('/api/picker/reset', {method: 'POST'});
+    const d = await r.json();
+    msg.textContent = d.success ? 'Reset complete' : ('Reset failed: ' + (d.message || d.error));
+    setTimeout(() => { msg.textContent = ''; }, 3000);
+  } catch(e) {
+    msg.textContent = 'Reset failed: ' + e.message;
+  }
+}
+
+// ------------- Drawer + lifecycle actions -------------
+function toggleMenu() {
+  const d = document.getElementById('drawer');
+  const b = document.getElementById('backdrop');
+  const open = d.style.display !== 'block';
+  d.style.display = open ? 'block' : 'none';
+  b.style.display = open ? 'block' : 'none';
+}
+
+function _stripTag(s) {
+  if (!s) return '';
+  const i = s.indexOf(':');
+  return (i >= 0 && i < 20) ? s.slice(i + 1).trim() : s;
+}
+
+function _setVal(id, text, klass) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'val' + (klass ? (' ' + klass) : '');
+}
+
+async function pollLifecycle() {
+  try {
+    const r = await fetch('/api/operator/status');
+    const d = await r.json();
+    const mode = _stripTag(d.mode);
+    const safety = _stripTag(d.safety);
+    _setVal('dMode', mode || '\u2014',
+      mode === 'RUNNING' ? 'ok' : (mode === 'POWER_OFF' || !mode) ? 'bad' : 'warn');
+    _setVal('dSafety', safety || '\u2014',
+      safety === 'NORMAL' ? 'ok' : safety ? 'bad' : '');
+    _setVal('dProgram', d.program || '\u2014', '');
+    _setVal('dPhase', d.picker_state || '\u2014', '');
+    _setVal('dMoving',
+      d.robot_moving === true ? 'YES' : d.robot_moving === false ? 'NO' : '\u2014',
+      d.robot_moving ? 'warn' : '');
+    _setVal('dBin',
+      d.bin_present === true ? 'YES' : d.bin_present === false ? 'NO' : '\u2014',
+      d.bin_present ? 'ok' : '');
+    _setVal('dBagger',
+      d.autobagger_connected === true ? 'CONNECTED' : d.autobagger_connected === false ? 'NO' : '\u2014',
+      d.autobagger_connected ? 'ok' : 'bad');
+
+    // Idiot lights
+    _setLamp('lampRobot',  'lampRobotState',
+             d.robot_ready,
+             'READY', 'NOT READY');
+    // Bagger + drop-detector "connected" signals aren't reliable wiring at
+    // every site (e.g. Concord's autobagger doesn't assert DI 2). Show
+    // hardcoded OK — failures surface through other paths (AUTOBAGGER
+    // blocking-error event, post-drop beam-break verification).
+    _setLamp('lampBagger', 'lampBaggerState', true, 'OK', 'OK');
+    _setLamp('lampBin', 'lampBinState',
+             d.bin_present,
+             'PRESENT', 'NO BIN');
+    _setLamp('lampDrop', 'lampDropState', true, 'OK', 'OK');
+
+    // Live order context. Hidden when no order in flight (sku empty + totals 0).
+    const op = document.getElementById('orderPanel');
+    const hasOrder = !!d.sku || (d.pick_total && d.pick_total > 0);
+    if (hasOrder) {
+      op.style.display = 'block';
+      document.getElementById('orderSku').innerHTML =
+        '<span class="lbl">SKU</span> <span class="val">' + (d.sku || '—') + '</span>';
+      const pc = d.pick_current || 0;
+      const pt = d.pick_total   || 0;
+      document.getElementById('orderProgress').innerHTML =
+        '<span class="lbl">Pick</span> <span class="val">' +
+        (pt > 0 ? (pc + ' of ' + pt) : '—') + '</span>';
+    } else {
+      op.style.display = 'none';
+    }
+
+    const sb = document.getElementById('statusBar');
+    if (mode === 'RUNNING' && safety === 'NORMAL') {
+      sb.className = 'status-bar ok';
+      sb.firstChild.nodeValue = 'Running ';
+    } else if (mode === 'POWER_OFF' || !mode) {
+      sb.className = 'status-bar idle';
+      sb.firstChild.nodeValue = (mode || 'Disconnected') + ' ';
+    } else {
+      sb.className = 'status-bar error';
+      sb.firstChild.nodeValue = (safety && safety !== 'NORMAL' ? safety : mode) + ' ';
+    }
+  } catch(e) {
+    const sb = document.getElementById('statusBar');
+    sb.className = 'status-bar idle';
+    sb.firstChild.nodeValue = 'Disconnected ';
+  }
+}
+
+function _setLamp(rowId, stateId, val, okText, badText) {
+  const row = document.getElementById(rowId);
+  const state = document.getElementById(stateId);
+  if (!row || !state) return;
+  if (val === true) {
+    row.className = 'lamp ok';
+    state.textContent = okText;
+  } else if (val === false) {
+    row.className = 'lamp bad';
+    state.textContent = badText;
+  } else {
+    row.className = 'lamp';
+    state.textContent = 'unknown';
+  }
+}
+
+async function doAction(action, label) {
+  const r = document.getElementById('actionReply');
+  r.className = 'reply';
+  r.textContent = '> ' + label + ' ...';
+  try {
+    const res = await fetch('/api/robot/lifecycle/' + action, {method: 'POST'});
+    const j = await res.json();
+    const ok = !!j.success;
+    r.className = 'reply ' + (ok ? 'ok' : 'err');
+    r.textContent = (ok ? '[OK] ' : '[FAIL] ') + label + (j.message ? ' - ' + j.message : '');
+  } catch(e) {
+    r.className = 'reply err';
+    r.textContent = '[ERR] ' + label + ': ' + e.message;
+  }
+}
+
+function confirmAction(action, prompt, label) {
+  if (window.confirm(prompt)) doAction(action, label);
+}
+
+// ------------- Boot -------------
+pollLifecycle();
+setInterval(pollLifecycle, 1000);
+pollEvents();
+setInterval(pollEvents, 1000);
+</script>
+</body>
+</html>

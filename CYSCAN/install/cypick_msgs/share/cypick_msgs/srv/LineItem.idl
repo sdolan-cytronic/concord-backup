@@ -1,0 +1,41 @@
+// generated from rosidl_adapter/resource/srv.idl.em
+// with input from cypick_msgs/srv/LineItem.srv
+// generated code does not contain a copyright notice
+
+
+module cypick_msgs {
+  module srv {
+    @verbatim (language="comment", text=
+      "Request")
+    struct LineItem_Request {
+      string sku;
+
+      int32 quantity;
+
+      int32 pick_current;
+
+      int32 pick_total;
+
+      float expected_width;
+
+      float expected_length;
+
+      string units;
+
+      float tolerance_pct;
+
+      @verbatim (language="comment", text=
+        "base64 encoded label file (empty string if not provided)")
+      string zpl_data_base64;
+
+      boolean autobagger_mode;
+    };
+    @verbatim (language="comment", text=
+      "Response")
+    struct LineItem_Response {
+      boolean success;
+
+      string message;
+    };
+  };
+};

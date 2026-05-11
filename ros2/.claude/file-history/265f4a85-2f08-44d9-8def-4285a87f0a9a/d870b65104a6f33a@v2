@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Shared base class for line_item state machines (v1, v2, etc).
+
+LineItemBase owns all the ROS2 plumbing — subscriptions, publishers, service
+clients, parameter loading, topic callbacks, and helper service-call wrappers.
+Subclasses are expected to:
+  - Set their own ROS node name via super().__init__(node_name)
+  - Implement state_machine_callback()
+  - Optionally override clear_line_item() / go_to_dormant() for extra state
+"""
+
+import time
+import json
+import base64
+import socket
+from datetime import datetime
+from typing import Optional
+
+import rclpy
+from rclpy.node import Node
+
+from std_msgs.msg import Bool, String, Int32
+from std_srvs.srv import Trigger, SetBool
+from geometry_msgs.msg import PoseStamped
+
+from cypick_msgs.srv import LineItem, MoveRobot, BestPick
+from cypick_msgs.msg import GripQuality
+
+
+class LineItemBase(Node):
+    """Shared infrastructure for line_item state machine implementations.
+
+    Provides ROS subscriptions, publishers, service clients, parameter loading,
+    helper functions for outgoing service calls, and the /line_item service
+    handler. Subclasses implement state_machine_callback().
+    """
+
+    # ---------------- state machine state constants ----------------
+    # Shared so v1 and v2 can both use the same numeric IDs on
+    # /line_item_state_machine_num for downstream consumers.
+    STATE_ROBOT_OFFLINE = 0
+    STATE_DORMANT = 1
+    STATE_HAVE_BIN_AND_API_CALL_WAITING_FOR_DEST_TOTE_OR_AUTOBAGGER = 3
+    STATE_START_FIRST_PICK_IN_ORDER = 4
+    STATE_LAUNCH_FIRST_VISION_DETECTION_AND_SELECTION = 5
+    STATE_FIRST_GO_PICK_IN_BIN = 6
+    STATE_WAIT_FOR_FIRST_PICK_ROBOT_NOT_MOVING = 11
+    STATE_WAIT_FOR_PICK_ACTION_ROBOT_TO_BE_MOVING = 12
+    STATE_WAIT_FOR_PICK_ROBOT_ACTION_FINISHED_STOP_MOVING = 13
+    STATE_WAIT_FOR_GOOD_PICK_VACUUM_GRIP = 14
+    STATE_WAIT_FOR_SUCTION_TO_TURN_OFF_AFTER_FAILED_PICK = 15
+    STATE_WAIT_FOR_RETRY_MOVE_TO_HOME_ROBOT_TO_BE_MOVING = 16
+    STATE_WAIT_FOR_RETRY_MOVE_TO_HOME_ROBOT_TO_STOP_MOVING = 17
+    STATE_WAIT_FOR_MOVE_TO_TOTE_ROBOT_TO_BE_MOVING = 18
+    STATE_WAIT_FOR_ROBOT_TO_STOP_AT_TOTE_DROPOFF_POINT = 19
+    STATE_WAIT_FOR_SUCTION_TO_TURN_OFF_AFTER_SUCCESSFUL_DROPOFF = 20
+    STATE_WAIT_FOR_SUCTION_TO_TURN_OFF_AFTER_FAILED_DELIVERY_TO_TOTE = 21
+    STATE_WAIT_FOR_FULL_RELEASE = 22
+    STATE_LINE_ITEM_COMPLETE = 23
+    STATE_LINE_ITEM_COMPLETE_WAIT_ROBOT_TO_ARRIVE_HOME = 24
+    STATE_START_NEXT_INDIVIDUAL_PICK_IN_ORDER = 25
+    STATE_LAUNCH_SECONDARY_VISION_DETECTION_AND_SELECTION = 26
+    STATE_WAIT_FOR_SECONDARY_PICK_ROBOT_NOT_MOVING = 27
+    STATE_SECONDARY_GO_PICK_IN_BIN = 28
+    STATE_WAIT_FOR_BIN_TO_LEAVE = 29
+    STATE_TEMP_ENDLESS_LOOP = 30
+    STATE_AUTOBAGGER_CYCLE = 31
+    STATE_WAIT_FOR_AUTOBAGGER_CYCLE_MOVING = 32
+    STATE_WAIT_FOR_AUTOBAGGER_CYCLE_COMPLETE = 33
+
+    def __init__(self, node_name='line_item_server'):
+        super().__init__(node_name)
+        from cypick.version import log_version_banner
+        log_version_banner(self)
+
+        # /line_item service for api_node to call
+        self.srv = self.create_service(LineItem, '/line_item', self.ros_service_line_item_callback)
+        self.get_logger().info('ROS2 service server is listening on /line_item')
+
+        now = time.monotonic()
+
+        # ---------------- system state subscriptions ----------------
+        self.create_subscription(Bool, '/system_monitor_connected', self.system_monitor_connected_callback, 10)
+        self.system_monitor_connected = False
+        self.system_monitor_connected_rec_secs = now
+
+        self.create_subscription(Bool, '/robot_ready', self.robot_ready_callback, 10)
+        self.robot_ready = False
+        self.robot_ready_rec_secs = now
+
+        self.create_subscription(Bool, '/robot_ok_for_command', self.robot_ok_for_command_callback, 10)
+        self.robot_ok_for_command = False
+        self.robot_ok_for_command_rec_secs = now
+
+        self.create_subscription(Bool, '/bin_present', self.bin_present_callback, 10)
+        self.bin_present = False
+        self.bin_present_time_rec_secs = now
+        self.last_bin_present = False
+
+        self.create_subscription(Bool, '/tote_present', self.tote_present_callback, 10)
+        self.tote_present = True  # tote gating disabled
+        self.tote_present_time_rec_secs = now
+        self.last_tote_3ago = False
+        self.last_tote_2ago = False
+        self.last_tote_1ago = False
+        self.line_item_tote_error = False
+        self.tote_removed_error_flashing = False
+        self.tote_removed_error_flashing_counter = 0
+        self.tote_owned_by_robot = False
+        self.tote_barcode = 'barcode_123'
+
+        self.create_subscription(Bool, '/vacuum_on', self.vacuum_on_callback, 10)
+        self.vacuum_on = False
+
+        self.create_subscription(GripQuality, '/suction_grasp_quality', self.suction_grasp_quality_callback, 10)
+        self.suction_grasp_quality = GripQuality.NO_GRIP
+
+        # /robot_moving — default True until proven otherwise. Combined with
+        # the freshness check (now - robot_moving_rec_secs < ROBOT_MSG_TIMEOUT_SECS)
+        # in subclass state machines, this prevents acting on a stale False
+        # left over from a previous run.
+        self.create_subscription(Bool, '/robot_moving', self.robot_moving_callback, 10)
+        self.robot_moving = True
+        self.robot_moving_rec_secs = now
+
+        self.create_subscription(Bool, '/robot_in_or_over_bin', self.robot_in_or_over_bin_callback, 10)
+        self.robot_in_or_over_bin = False
+        self.robot_in_or_over_bin_rec_secs = now
+
+        # ---------------- state machine publishers ----------------
+        self.pub_state_machine_state = self.create_publisher(String, '/line_item_state_machine_state', 10)
+        self.pub_state_machine_num = self.create_publisher(Int32, '/line_item_state_machine_num', 10)
+
+        # ---------------- robot move service clients ----------------
+        self.move_client_home_to_bin = self.create_client(MoveRobot, "/robot_arm_move_from_home_to_bin_pick")
+        self.move_client_bin_to_tote = self.create_client(MoveRobot, "/robot_arm_move_from_bin_thru_home_to_tote")
+        self.move_client_drop_item = self.create_client(Trigger, "/robot_arm_drop_item")
+        self.move_client_tote_to_home = self.create_client(Trigger, "/robot_arm_move_from_tote_to_home_position")
+        self.delay_start = now
+
+        # ---------------- declare ROS2 parameters ----------------
+        def _p(name, default):
+            self.declare_parameter(name, default)
+            return self.get_parameter(name).value
+
+        self.config = {
+            'pick_suction_on_get_grip_delay_time': _p('robot_motion.pick_suction_on_get_grip_delay_time', 0.2),
+            'drop_suction_off_delay_time': _p('robot_motion.drop_suction_off_delay_time', 0.1),
+            'suction_sensor_enabled': _p('robot_motion.suction_sensor_enabled', True),
+        }
+
+        self.STATE_MACHINE_RATE_HZ = _p('line_item.state_machine_rate_hz', 10.0)
+        self.ONLINE_TIMEOUT_SECS = _p('line_item.online_timeout_secs', 2)
+        self.BIN_TIMEOUT_SECS = _p('line_item.bin_timeout_secs', 1)
+        self.LINE_ITEM_TIMEOUT_SECS = _p('line_item.line_item_timeout_secs', 30)
+        self.TOTE_TIMEOUT_SECS = _p('line_item.tote_timeout_secs', 1)
+        self.ROBOT_MSG_TIMEOUT_SECS = _p('line_item.robot_msg_timeout_secs', 2)
+
+        self.wms_close_bin_url = _p('network.wms_close_bin_url', 'https://api.cytronic.ai/picker/complete/')
+        self.wms_auth_token = _p('network.wms_auth_token', '')
+
+        self.printer_ip = _p('label_printer.printer_ip', '10.64.19.124')
+        self.printer_port = _p('label_printer.printer_port', 9100)
+        if self.printer_ip:
+            self.get_logger().info(f"Label printer configured: {self.printer_ip}:{self.printer_port}")
+        else:
+            self.get_logger().warn("Label printer IP not configured")
+
+        # ---------------- expected size for current line item ----------------
+        self.expected_width_val = 0.0
+        self.expected_length_val = 0.0
+        self.units_val = ""
+        self.expected_tol_pct_val = 0.0
+
+        # turn off lights
+        self.call_bool_service('/set_white_light', False)
+        self.call_bool_service('/set_green_light', False)
+        self.call_bool_service('/set_red_light', False)
+
+        # initial state
+        self.clear_line_item()
+        self.line_item_active_rec_secs = time.monotonic()
+        self.state = self.STATE_ROBOT_OFFLINE
+        self.last_state = -1
+        self.last_dormant_msg = ''
+
+        # 3D pose destination for robot moves (output of vision detection or dropoff point)
+        self.target_pose: PoseStamped = None
+
+        # state machine timer — fires self.state_machine_callback() which
+        # subclasses must implement
+        self.timer = self.create_timer(1.0 / self.STATE_MACHINE_RATE_HZ, self.state_machine_callback)
+        self.get_logger().info(f'{node_name} state machine updating at {self.STATE_MACHINE_RATE_HZ} Hz')
+
+    # ---------------- subclass extension points ----------------
+    def state_machine_callback(self):
+        """Subclasses must implement the actual state machine."""
+        raise NotImplementedError(
+            'LineItemBase subclasses must implement state_machine_callback()')
+
+    def clear_line_item(self):
+        """Clear line item state. Subclasses may override and call super()."""
+        self.line_item_active = False
+        self.quantity = 0
+        self.sku = ''
+        self.pick_current = 0
+        self.pick_total = 0
+        self.full_request = {}
+        self.autobagger_mode = False
+        # reset stats
+        self.num_items_moved = 0
+        self.pick_start_time_ms = self.get_clock().now()
+        self.line_item_start_time_ms = self.get_clock().now()
+        # clear expected size
+        self.expected_width_val = 0.0
+        self.expected_length_val = 0.0
+        self.units_val = ""
+        self.expected_tol_pct_val = 0.0
+
+    def go_to_dormant(self):
+        """Reset to dormant state. Subclasses may override and call super()."""
+        self.clear_line_item()
+        self.state = self.STATE_DORMANT
+        self.last_dormant_msg = ''
+
+    # ---------------- /line_item service handler ----------------
+    def ros_service_line_item_callback(self, request, response):
+        """Handle incoming /line_item service requests.
+
+        Stores the request fields, prints the label (on first pick), and
+        returns success/failure. The state machine in the subclass picks up
+        line_item_active and acts on it.
+        """
+        self.get_logger().debug(f'request = {request}')
+
+        if self.state != self.STATE_DORMANT:
+            self.get_logger().error('Cannot handle new line item request, busy with current operation')
+            response.success = False
+            response.message = 'Robot arm and port busy with current operation'
+            return response
+
+        # store line item info
+        self.line_item_active = True
+        self.line_item_active_rec_secs = time.monotonic()
+
+        self.quantity = getattr(request, 'quantity', 0)
+        self.sku = getattr(request, 'sku', '')
+        self.pick_current = getattr(request, 'pick_current', 1)
+        self.pick_total = getattr(request, 'pick_total', 1)
+
+        width_val = getattr(request, 'expected_width', 0.0)
+        self.expected_width_val = float(width_val) if isinstance(width_val, (int, float)) and width_val > 0 else 0.0
+
+        length_val = getattr(request, 'expected_length', 0.0)
+        self.expected_length_val = float(length_val) if isinstance(length_val, (int, float)) and length_val > 0 else 0.0
+
+        self.units_val = getattr(request, 'units', '')
+
+        tol_val = getattr(request, 'tolerance_pct', 0.0)
+        self.expected_tol_pct_val = float(tol_val) if isinstance(tol_val, (int, float)) else 0.0
+
+        self.autobagger_mode = getattr(request, 'autobagger_mode', False)
+
+        self.full_request = {
+            'sku': self.sku,
+            'quantity': self.quantity,
+            'pick_current': self.pick_current,
+            'pick_total': self.pick_total,
+            'expected_width': self.expected_width_val,
+            'expected_length': self.expected_length_val,
+            'units': self.units_val,
+            'expected_tolerance_pct': self.expected_tol_pct_val,
+            'zpl_data_base64': getattr(request, 'zpl_data_base64', ''),
+            'autobagger_mode': self.autobagger_mode,
+        }
+
+        self.get_logger().info(
+            f"  received line item request: SKU={self.sku}, "
+            f"Quantity={self.quantity}, Pick Current={self.pick_current}, Pick Total={self.pick_total},")
+        self.get_logger().info(
+            f"                              Expected Width={self.expected_width_val}, Expected Length={self.expected_length_val},")
+        self.get_logger().info(
+            f"                              Units={self.units_val}, Expected Tolerance={self.expected_tol_pct_val},")
+        self.get_logger().info(
+            f"                              Label (zpl_data_base64)={'provided' if self.full_request['zpl_data_base64'] else 'none'}")
+        self.get_logger().info(
+            f"                              Autobagger mode={self.autobagger_mode}")
+
+        # write ZPL if provided — only print on first pick of order
+        if self.full_request['zpl_data_base64']:
+            zpl_bytes = base64.b64decode(self.full_request['zpl_data_base64'])
+            timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            label_filename = f"label_{self.sku}_{timestamp_str}.zpl"
+            with open(label_filename, 'wb') as label_file:
+                label_file.write(zpl_bytes)
+            self.get_logger().info(f"  wrote label ZPL data to file: {label_filename}")
+            if self.pick_current == 1:
+                self.send_zpl_to_printer(zpl_bytes)
+                self.get_logger().info(f"  sent ZPL to printer (pick_current=1)")
+            else:
+                self.get_logger().info(f"  skipping ZPL print (pick_current={self.pick_current}, not first line item)")
+
+        response.success = True
+        response.message = f"Line item initiated for SKU {request.sku}, quantity {request.quantity}"
+        return response
+
+    # ---------------- label printer ----------------
+    def send_zpl_to_printer(self, zpl_bytes):
+        """Send ZPL data to the label printer over TCP socket."""
+        if not self.printer_ip:
+            self.get_logger().warn("Label printer IP not configured, skipping print")
+            return
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(5.0)
+                s.connect((self.printer_ip, self.printer_port))
+                s.sendall(zpl_bytes)
+            self.get_logger().info(f"  sent ZPL to printer at {self.printer_ip}:{self.printer_port}")
+        except Exception as e:
+            self.get_logger().error(f"  failed to send ZPL to printer: {e}")
+
+    # ---------------- topic callbacks ----------------
+    def system_monitor_connected_callback(self, msg):
+        self.system_monitor_connected = msg.data
+        self.system_monitor_connected_rec_secs = time.monotonic()
+        if not self.system_monitor_connected:
+            self.state = self.STATE_ROBOT_OFFLINE
+
+    def robot_ready_callback(self, msg):
+        self.robot_ready = msg.data
+        self.robot_ready_rec_secs = time.monotonic()
+        if not self.robot_ready:
+            self.state = self.STATE_ROBOT_OFFLINE
+
+    def robot_ok_for_command_callback(self, msg):
+        self.robot_ok_for_command = msg.data
+        self.robot_ok_for_command_rec_secs = time.monotonic()
+        if not self.robot_ok_for_command:
+            self.state = self.STATE_ROBOT_OFFLINE
+
+    def bin_present_callback(self, msg):
+        self.bin_present = msg.data
+        self.bin_present_time_rec_secs = time.monotonic()
+        if self.bin_present != self.last_bin_present:
+            if self.bin_present:
+                self.get_logger().info('bin arrived')
+            else:
+                self.get_logger().info('bin retracted')
+        self.last_bin_present = self.bin_present
+
+    def tote_present_callback(self, msg):
+        # Tote gating disabled — always treat as present, ignore sensor edges
+        self.tote_present = True
+        self.tote_present_time_rec_secs = time.monotonic()
+
+    def robot_moving_callback(self, msg):
+        self.robot_moving = msg.data
+        self.robot_moving_rec_secs = time.monotonic()
+
+    def robot_in_or_over_bin_callback(self, msg):
+        self.robot_in_or_over_bin = msg.data
+        self.robot_in_or_over_bin_rec_secs = time.monotonic()
+
+    def vacuum_on_callback(self, msg):
+        self.vacuum_on = msg.data
+
+    def suction_grasp_quality_callback(self, msg):
+        self.suction_grasp_quality = msg.quality
+
+    # ---------------- outgoing API calls ----------------
+    def call_wms_close_bin(self):
+        """Send close bin request directly to WMS"""
+        close_bin_url = self.wms_close_bin_url
+        try:
+            self.get_logger().info(f"  sending close_bin request to {close_bin_url}")
+            import requests
+            wms_response = requests.post(
+                close_bin_url,
+                headers={'Authorization': f'Token {self.wms_auth_token}'},
+                json=None)
+            if wms_response.status_code == 200:
+                self.get_logger().info("        *** close_bin request successful, response: " + wms_response.text)
+            else:
+                self.get_logger().error(
+                    f"close_bin request failed with status code {wms_response.status_code}" + wms_response.text)
+        except Exception as e:
+            self.get_logger().error(f"Error sending close_bin request: {e}")
+
+    def call_wms_send_tote_barcode(self):
+        """Send tote barcode to WMS (disabled — early return)."""
+        return
+
+    # ---------------- outgoing ROS2 service calls ----------------
+    def call_robot_move_service_with_3d_target(self, service_name,
+                                               pose: PoseStamped,
+                                               timeout_sec=2.0, move_timeout_sec=20.0) -> bool:
+        """Call a MoveRobot service in 'robot_server'."""
+        temp_node_name = f'temp_robmove_client_{int(time.time())}'
+        temp_node = None
+        try:
+            temp_node = Node(temp_node_name)
+            temp_client = temp_node.create_client(MoveRobot, service_name)
+            if not temp_client.wait_for_service(timeout_sec):
+                raise RuntimeError(f"  {service_name} service not available")
+            self.get_logger().info(f'  called {service_name} service for detection and robot script send')
+            request = MoveRobot.Request()
+            request.target_pose = pose
+            future = temp_client.call_async(request)
+            timeout_count = 0
+            max_timeout_count = move_timeout_sec / 0.1
+            while not future.done() and timeout_count < max_timeout_count:
+                rclpy.spin_once(temp_node, timeout_sec=0.1)
+                timeout_count += 1
+            if not future.done():
+                raise TimeoutError(f"  {service_name} service call timed out")
+            result = future.result()
+            self.get_logger().info(f'  service responded with: ' + str(result.success) + ':' + result.message)
+            return True
+        except Exception as e:
+            self.get_logger().error(f'Error in {service_name} service call: {str(e)}')
+            raise
+        finally:
+            if temp_node is not None:
+                temp_node.destroy_node()
+
+    def call_trigger_service(self, service_name,
+                             timeout_sec=2.0, move_timeout_sec=20.0):
+        """Call a Trigger service."""
+        temp_node_name = f'temp_trigger_client_{int(time.time())}'
+        temp_node = None
+        try:
+            temp_node = Node(temp_node_name)
+            temp_client = temp_node.create_client(Trigger, service_name)
+            if not temp_client.wait_for_service(timeout_sec):
+                raise RuntimeError(f"{service_name} service not available")
+            self.get_logger().info(f'  called {service_name} service')
+            request = Trigger.Request()
+            future = temp_client.call_async(request)
+            timeout_count = 0
+            max_timeout_count = move_timeout_sec / 0.1
+            while not future.done() and timeout_count < max_timeout_count:
+                rclpy.spin_once(temp_node, timeout_sec=0.1)
+                timeout_count += 1
+            if not future.done():
+                raise TimeoutError(f"{service_name} service call timed out")
+            result = future.result()
+            self.get_logger().info(f'  service responded with: {result.success}:{result.message}')
+            return True
+        except Exception as e:
+            self.get_logger().error(f'Error in {service_name} service call: {str(e)}')
+            raise
+        finally:
+            if temp_node is not None:
+                temp_node.destroy_node()
+
+    def call_bool_service(self, service_name, value, timeout_sec=2.0):
+        """Generic SetBool service call (currently a no-op — early return)."""
+        return
+
+    def call_vision_detection_and_selection_service(self, timeout_sec=5.0) -> Optional[PoseStamped]:
+        """Call best_pick service to get the optimal pick pose."""
+        self.get_logger().info('  calling /get_best_pick for pose to grab item from bin')
+        temp_node_name = f'temp_best_pick_client_{int(time.time())}'
+        self.get_logger().info(f'Creating temporary node {temp_node_name}')
+        temp_node = None
+        try:
+            temp_node = Node(temp_node_name)
+            temp_client = temp_node.create_client(BestPick, '/get_best_pick')
+            self.get_logger().info('Waiting for best_pick service...')
+            if not temp_client.wait_for_service(timeout_sec=timeout_sec):
+                self.get_logger().error("Best pick service not available")
+                return None
+
+            request = BestPick.Request()
+            request.expected_width = float(self.expected_width_val)
+            request.expected_length = float(self.expected_length_val)
+            request.tolerance_pct = float(self.expected_tol_pct_val)
+            request.units = self.units_val or ''
+
+            self.get_logger().info('Sending best_pick request')
+            future = temp_client.call_async(request)
+            self.get_logger().info('Waiting for best_pick response')
+            timeout_count = 0
+            max_timeout_count = 100  # 10 seconds max
+            while not future.done() and timeout_count < max_timeout_count:
+                rclpy.spin_once(temp_node, timeout_sec=0.1)
+                timeout_count += 1
+
+            if not future.done():
+                self.get_logger().error("Best pick service call timed out")
+                return None
+
+            result = future.result()
+            self.get_logger().info('Got best_pick response successfully')
+
+            if not result.success:
+                self.get_logger().error(f"Best pick failed: {result.message}")
+                return None
+
+            if not result.detection:
+                self.get_logger().error("No best pick returned")
+                return None
+
+            best = result.detection
+            pose = PoseStamped()
+            pose.header.frame_id = "base"
+            pose.pose.position.x = float(best.base_x)
+            pose.pose.position.y = float(best.base_y)
+            pose.pose.position.z = float(best.base_z)
+            pose.pose.orientation.w = 1.0
+
+            self.get_logger().info(
+                f"Got best pick at [{pose.pose.position.x:.3f}, "
+                f"{pose.pose.position.y:.3f}, {pose.pose.position.z:.3f}]")
+            return pose
+
+        except Exception as e:
+            self.get_logger().error(f'Error in best_pick service call: {str(e)}')
+            return None
+        finally:
+            if temp_node is not None:
+                temp_node.destroy_node()

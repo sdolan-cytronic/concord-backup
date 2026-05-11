@@ -1,0 +1,273 @@
+# system_config.yaml Reference
+
+All parameters live under `/**/ros__parameters`. Coordinates are in the UR controller's base frame (base_link at 0,0,0). Units noted per parameter.
+
+---
+
+## network
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `robot_ip` | 192.168.203.105 | IP address of the UR10e robot arm |
+| `urscript_port` | 30002 | TCP port for sending URScript commands to the robot |
+| `api_port` | 5000 | Flask REST API port (legacy, not actively used) |
+| `label_printer_ip` | 10.64.19.124 | Zebra label printer IP address |
+| `label_printer_port` | 9100 | Zebra label printer TCP port (raw socket) |
+| `wms_close_bin_url` | https://api.cytronic.ai/picker/complete/ | WMS endpoint called when a bin pick is complete |
+| `detection_api_url` | https://serverless.roboflow.com | Roboflow API endpoint for object detection inference |
+
+## frames
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `base_frame` | base_link | TF parent frame for robot base |
+| `tool_frame` | tool0 | TF frame for robot end effector |
+| `camera_frame` | camera_color_optical_frame | TF frame for camera optical center |
+
+## robot_motion
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `max_acc` | 0.9 | m/s² | Maximum acceleration for robot moves |
+| `max_vel` | 0.25 | m/s | Maximum velocity for robot moves |
+| `approach_height` | 0.03 | m | Height above target to approach before descending for pick |
+| `pick_suction_on_get_grip_delay_time` | 0.2 | s | Delay after suction ON before descending into object |
+| `drop_suction_off_delay_time` | 0.1 | s | Delay after suction OFF before lifting away |
+| `drop_height` | 0.05 | m | Height above tote destination for drop |
+| `sleep_time` | 0.2 | s | General sync delay (not actively used) |
+| `end_effector_width` | 0.05 | m | Vacuum gripper width for collision checking in best_pick_server |
+| `socket_timeout` | 2.0 | s | TCP socket timeout for URScript transmission |
+| `reconnect_wait_timeout` | 5.0 | s | Max wait for robot ready after socket reconnect |
+| `connection_check_rate_hz` | 1.0 | Hz | Robot connection health poll frequency |
+
+## workspace
+
+Defines 3D bounding boxes for safe robot operation. Picks/moves outside these bounds are rejected.
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `x_min_limit` | -0.3448 | m | Bin minimum X boundary |
+| `x_max_limit` | 0.2078 | m | Bin maximum X boundary |
+| `y_min_limit` | 0.4907 | m | Bin minimum Y boundary |
+| `y_max_limit` | 0.8066 | m | Bin maximum Y boundary |
+| `ceiling` | 0.2833 | m | Bin maximum Z (top of reachable zone) |
+| `floor` | -0.0266 | m | Bin minimum Z (bottom of bin). Also limits search descent depth. |
+| `tote_x_min_limit` | -0.268 | m | Tote minimum X |
+| `tote_x_max_limit` | 0.266 | m | Tote maximum X |
+| `tote_y_min_limit` | -0.73 | m | Tote minimum Y |
+| `tote_y_max_limit` | 0.1 | m | Tote maximum Y |
+| `tote_z_max_limit` | 1.9 | m | Tote maximum Z |
+| `tote_z_min_limit` | -0.266 | m | Tote minimum Z |
+
+## waypoints
+
+Named poses the robot moves through during pick/place trajectories. All in base_link frame.
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `return_pose_x/y/z` | 0.371, -0.226, 0.106 | m | Safe return position after operations |
+| `home_pose_x/y/z` | 0.325, 0.344, 0.439 | m | Primary neutral/safe position, intermediate waypoint |
+| `safe_high_bin_center_pose_x/y/z` | 0.017, 0.494, 0.439 | m | Above bin center, collision-avoidance waypoint |
+| `safe_high_outside_port_diagonal_to_tote_pose_x/y/z` | 0.345, 0.344, 0.238 | m | Outside bin opening, transition between bin and tote |
+| `destination_tote_pose_x/y/z` | 0.391, -0.226, 0.158 | m | Drop position inside tote |
+| `default_orientation_rx/ry/rz` | -3.14159, -0.265, 0.0 | rad | Fixed end-effector orientation (UR axis-angle) for all moves |
+
+## search
+
+Parameters for the adaptive vacuum pick search — robot descends while monitoring suction sensor.
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `max_penetration_depth` | 0.03 | m | Max distance below object surface before aborting search |
+| `search_step_size` | 0.005 | m | Descent increment per search step |
+| `search_velocity` | 0.03 | m/s | Velocity during suction search (slower than normal) |
+
+## size_gate
+
+Validates detected object dimensions against expected item size from WMS.
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `size_gate_units` | mm | — | Unit system for dimension validation ("mm", "in", "m") |
+| `size_gate_tolerance_pct` | 12.5 | % | Tolerance when comparing detected vs expected dimensions |
+
+## io_pins
+
+Maps UR robot digital I/O pins and RTDE registers to hardware signals.
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `bin_proximity_input` | 4 | Digital input: bin proximity sensor |
+| `tote_present_input` | 0 | Digital input: tote presence detection |
+| `autobagger_connected_input` | 2 | Digital input: autobagger connection status |
+| `vacuum_output` | 4 | Digital output: vacuum pump control |
+| `autobag_cycle_output` | 0 | Digital output: trigger autobagger cycle |
+| `vacuum_switch_out1_tool_input` | 16 | Tool digital input: primary vacuum switch threshold |
+| `vacuum_switch_out2_tool_input` | 17 | Tool digital input: secondary vacuum switch threshold |
+| `suction_sensor_tool_pin` | 1 | Tool digital input: suction detection during pick |
+| `autobag_ready_input` | 0 | Digital input: autobagger ready status |
+| `autobag_error_input` | 1 | Digital input: autobagger error status |
+| `robot_moving_rtde_register` | 12 | RTDE int register: robot motion status flag |
+| `robot_in_or_over_bin_rtde_register` | 13 | RTDE int register: robot position relative to bin flag |
+
+## urscript_gen
+
+Parameters embedded into generated URScript programs for motion profiling.
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `max_acc` | 0.9 | m/s² | Acceleration for normal moves (duplicates robot_motion) |
+| `max_vel` | 0.25 | m/s | Velocity for normal moves (duplicates robot_motion) |
+| `jog_acc` | 0.5 | m/s² | Acceleration for manual jog moves |
+| `jog_vel` | 0.25 | m/s | Velocity for manual jog moves |
+| `blend_radius_large` | 0.2 | m | Path blending for large curved transitions |
+| `blend_radius_medium` | 0.15 | m | Path blending for medium transitions |
+| `blend_radius_small` | 0.1 | m | Path blending for small/tight transitions |
+| `vacuum_start_delay` | 0.1 | s | Delay after vacuum command before descending |
+| `autobag_cycle_pulse_duration` | 2.0 | s | Duration of autobagger cycle trigger pulse |
+| `autobag_poll_sleep` | 0.1 | s | Sleep interval when polling autobagger status |
+
+## system_monitor
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `poll_rate_hz` | 10.0 | Hz | Frequency for polling robot I/O and publishing joint states via RTDE |
+| `joint_names` | [shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3] | — | UR joint names for `/joint_states` topic |
+
+## detection_server
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `api_key` | 8rZEZ0P9ugiJuhxdOVBc | — | Roboflow API key |
+| `workspace_name` | carton-eez7p | — | Roboflow workspace containing the detection model |
+| `workflow_id` | wholesalebb | — | Roboflow workflow ID for detection |
+| `roi_x` | 250 | px | ROI origin X |
+| `roi_y` | 4 | px | ROI origin Y |
+| `roi_width` | 900 | px | ROI width |
+| `roi_height` | 610 | px | ROI height |
+| `warmup_image_size` | 640 | px | Dummy image size for model weight preload |
+| `confidence_threshold` | 0.5 | 0-1 | Detection confidence threshold |
+| `debug_mode` | false | — | Enable debug logging |
+| `save_debug_images` | false | — | Save debug images to disk |
+| `visualize_plane_fit` | false | — | Visualize plane fitting results |
+
+**Not actively used** (defined but hardcoded to 0 in current code):
+`plane_region_scale`, `plane_min_points`, `ransac_threshold`, `ransac_max_iterations`, `ransac_min_samples`, `depth_filter_enabled`, `depth_median_kernel`, `min_valid_depth`, `max_valid_depth`, `min_plane_fit_quality`, `flatness_margin`, `normal_margin`, `flatness_decay_constant`, `normal_gradient_scale`, `min_surface_points_flatness`, `min_surface_points_normal`, `temp_image_path`
+
+## camera_transform
+
+Static camera pose relative to robot base (extrinsic calibration). Set via ArUco calibration or manually on the Camera tab.
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `x` | -0.038 | m | Camera X offset from base_link |
+| `y` | -0.6229 | m | Camera Y offset from base_link |
+| `z` | 1.2221 | m | Camera Z offset from base_link |
+| `yaw` | -1.57259 | rad | Camera yaw rotation |
+| `pitch` | 1.56941 | rad | Camera pitch rotation |
+| `roll` | 3.14041 | rad | Camera roll rotation |
+| `frame_id` | base_link | — | TF parent frame |
+| `child_frame_id` | camera_link | — | TF child frame |
+
+## label_printer
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `printer_ip` | 10.64.19.124 | Label printer IP (duplicates network.label_printer_ip) |
+| `printer_port` | 9100 | Label printer port (duplicates network.label_printer_port) |
+
+## line_item
+
+State machine timing and service timeouts for the pick/place orchestration.
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `state_machine_rate_hz` | 10.0 | Hz | State machine polling frequency |
+| `online_timeout_secs` | 2 | s | Timeout waiting for system online |
+| `bin_timeout_secs` | 1 | s | Timeout waiting for bin |
+| `line_item_timeout_secs` | 30 | s | Overall timeout for complete pick operation |
+| `tote_timeout_secs` | 1 | s | Timeout waiting for tote |
+| `robot_msg_timeout_secs` | 2 | s | Timeout waiting for robot status messages |
+| `service_timeout_sec` | 2.0 | s | ROS service call wait timeout |
+| `move_timeout_sec` | 20.0 | s | Robot movement command timeout |
+| `best_pick_timeout_sec` | 5.0 | s | Best pick selection timeout |
+| `best_pick_max_wait_count` | 100 | — | Max retries for best pick service |
+
+## api_node
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `flask_host` | 0.0.0.0 | — | Flask server bind address (all interfaces) |
+| `flask_port` | 5000 | — | Flask server port |
+| `service_wait_timeout` | 2.0 | s | Timeout waiting for ROS services to become available |
+| `service_call_timeout` | 160.0 | s | Timeout for ROS service call execution |
+| `valid_units` | [mm, in, m] | — | Allowed dimension units from WMS API |
+| `upload_url` | http://10.64.6.139:9091 | — | Base URL of the upload/events server proxied by api_node |
+| `http_upstream_timeout_sec` | 5.0 | s | HTTP timeout for GET proxies to the events/metrics server |
+| `http_form_resolve_timeout_sec` | 10.0 | s | HTTP timeout for POST /events/:id/resolve |
+| `http_picker_reset_timeout_sec` | 30.0 | s | HTTP timeout for the dashboard /picker/reset trigger |
+
+## resource_monitor
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `poll_interval_sec` | 5.0 | s | Resource usage polling interval |
+| `rss_warn_mb` | 500.0 | MB | Alert threshold for per-process RSS memory |
+| `cpu_warn_pct` | 80.0 | % | Alert threshold for per-process CPU |
+| `workspace_mem_warn_mb` | 2000.0 | MB | Alert threshold for total workspace RSS |
+| `leak_window_size` | 60 | samples | Sliding window size for memory leak detection |
+| `leak_growth_threshold_mb` | 50.0 | MB | Memory growth threshold to trigger leak alert |
+
+## image_capture
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `enabled` | false | — | Enable/disable image capture mode for training data |
+| `upload_url` | http://localhost:9090/api/upload | — | Server endpoint for training data uploads |
+| `upload_timeout_sec` | 10.0 | s | Upload HTTP request timeout |
+| `machine_id` | (empty) | — | Machine identifier for upload metadata (defaults to hostname) |
+
+## pick_recorder
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `enabled` | true | — | Enable/disable pick attempt data recording |
+| `upload_url` | http://localhost:9090/api/pick | — | Server endpoint for pick data uploads |
+| `upload_timeout_sec` | 15.0 | s | Upload HTTP request timeout |
+| `machine_id` | (empty) | — | Machine identifier for upload metadata (defaults to hostname) |
+
+## picker
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `require_bin_present` | false | — | Block pick until `/bin_present` is true |
+| `pick_offset_x` | -0.025 | m | X offset applied to detection before commanding pick move |
+| `pick_offset_y` | -0.005 | m | Y offset applied to detection before commanding pick move |
+| `pick_offset_z` | 0.0 | m | Z offset applied to detection before commanding pick move |
+| `events_url` | http://10.64.6.139:9091 | — | Base URL for operator error-report round-trip |
+| `max_consecutive_fails` | 3 | count | Stop batch after this many consecutive failed picks (0 disables) |
+| `service_wait_timeout_sec` | 2.0 | s | `wait_for_service` timeout for downstream calls |
+| `service_call_poll_interval_sec` | 0.1 | s | Poll period while spinning on async service futures |
+| `bin_present_timeout_sec` | 60.0 | s | Max wait for bin sensor when `require_bin_present=true` |
+| `grip_check_delay_sec` | 0.3 | s | Delay after bin-pick motion before sampling grip quality |
+| `drop_delay_sec` | 0.5 | s | Delay after `/robot_arm_drop_item` before marking success |
+| `state_publish_rate_hz` | 2.0 | Hz | Publish rate for `/picker/state` + `/picker/state_num` |
+| `error_report_timeout_sec` | 660.0 | s | Long-poll timeout for operator error-acknowledgement |
+| `wms_close_bin_timeout_sec` | 10.0 | s | HTTP timeout for WMS close-bin notification |
+
+## best_pick
+
+| Parameter | Value | Units | Description |
+|-----------|-------|-------|-------------|
+| `sku_filter` | (empty) | — | If set, only detections whose `class_id` matches are considered |
+| `detection_service_check_interval_sec` | 2.0 | s | Background probe interval for `/get_detections` availability |
+| `detection_service_wait_timeout_sec` | 5.0 | s | `wait_for_service` timeout when invoking `/get_detections` |
+
+---
+
+## Notes
+
+- **Duplicate params**: `max_acc`/`max_vel` appear in both `robot_motion` and `urscript_gen`. `label_printer_ip`/`port` appear in both `network` and `label_printer`.
+- **Coordinate frame**: All poses and workspace limits use the UR controller's base frame. The URDF viewer rotates the robot model 180° around Z to match (see dashboard.html `v3dRobot.rotation.z = Math.PI`).
+- **Parameter flow**: YAML → ROS 2 parameter server → nodes declare and read params with fallback defaults.
+- **Safety**: Workspace limits are enforced by `best_pick_server.py` before any pick is attempted.

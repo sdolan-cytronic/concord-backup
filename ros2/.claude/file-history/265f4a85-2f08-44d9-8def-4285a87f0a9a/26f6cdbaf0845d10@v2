@@ -1,0 +1,11 @@
+---
+name: Detection server blocking inference fix
+description: detection_server_node runs Roboflow inference synchronously in executor thread — needs worker thread to prevent hangs
+type: project
+originSessionId: 265f4a85-2f08-44d9-8def-4285a87f0a9a
+---
+detection_server_node.py runs `client.run_workflow()` (synchronous HTTP to Roboflow) inside the ROS service callback on the single executor thread. If the API call hangs, the entire node is unresponsive and can't shut down cleanly.
+
+**Why:** Observed shutdown hangs and unresponsiveness after long idle periods. Stale HTTP connections make this worse.
+
+**How to apply:** Move inference to a worker thread or use MultiThreadedExecutor with MutuallyExclusiveCallbackGroup. Add a timeout to the inference call. This was identified in the detection_node_review.md (2026-04-03) as issue #2. Fix deferred — do when ready to tackle detection server reliability.

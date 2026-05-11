@@ -1,0 +1,6 @@
+setup.py
+cypick_msgs/__init__.py
+cypick_msgs.egg-info/PKG-INFO
+cypick_msgs.egg-info/SOURCES.txt
+cypick_msgs.egg-info/dependency_links.txt
+cypick_msgs.egg-info/top_level.txt

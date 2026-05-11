@@ -1,0 +1,13 @@
+package.xml
+setup.cfg
+setup.py
+../../../build/opta_bridge/opta_bridge.egg-info/PKG-INFO
+../../../build/opta_bridge/opta_bridge.egg-info/SOURCES.txt
+../../../build/opta_bridge/opta_bridge.egg-info/dependency_links.txt
+../../../build/opta_bridge/opta_bridge.egg-info/entry_points.txt
+../../../build/opta_bridge/opta_bridge.egg-info/requires.txt
+../../../build/opta_bridge/opta_bridge.egg-info/top_level.txt
+../../../build/opta_bridge/opta_bridge.egg-info/zip-safe
+opta_bridge/__init__.py
+opta_bridge/bin_present_node.py
+resource/opta_bridge

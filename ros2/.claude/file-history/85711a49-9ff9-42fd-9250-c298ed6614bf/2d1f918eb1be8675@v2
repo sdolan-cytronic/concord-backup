@@ -1,0 +1,18 @@
+---
+name: Inference server architecture (intel program)
+description: cypick-01..09-addison robots post to inference-01-addison which runs the intel program; repos are intel-server (Python) and intel (C++)
+type: project
+originSessionId: 85711a49-9ff9-42fd-9250-c298ed6614bf
+---
+Inference is centralized on a single host that all cypick robots post to.
+
+- **Inference host:** `inference-01-addison` at `10.64.17.233`
+- **Clients:** `cypick-01-addison` through `cypick-09-addison` post inference requests to the host
+- **Program running on the host:** referred to as "the intel program"
+- **Repos:**
+  - `intel-server` — Python, private, last updated ~2026-04-17
+  - `intel` — C++, private, last updated ~2026-04-17
+
+**Why:** Centralizing inference on one box lets the 9 robot nodes share GPU/model resources instead of each running their own stack.
+
+**How to apply:** When the user mentions inference, the intel program, or cross-robot detection behavior, assume traffic flows cypick-NN → `10.64.17.233`. If debugging per-robot detection issues, check both the robot-side client and the central intel server. Don't confuse this with the on-robot `detection_server_node` / Roboflow path in `project_detection_blocking_fix.md` — that is a separate code path.

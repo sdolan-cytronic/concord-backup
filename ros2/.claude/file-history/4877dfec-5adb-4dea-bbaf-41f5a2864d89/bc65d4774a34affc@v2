@@ -1,0 +1,17 @@
+---
+name: Autobag UR10e cold start quirks
+description: Pendant-free Cold Start requirements and timeout tuning for the UR10e via cypick_robot_server Dashboard path
+type: project
+originSessionId: 4877dfec-5adb-4dea-bbaf-41f5a2864d89
+---
+Cold Start (operator page button or `/robot/cold_start` service) drives the UR10e through the Dashboard Server (TCP 29999): safety check → `power on` → `brake release` → load program → play. Two gotchas:
+
+**Default timeout is too short.** `robot_lifecycle.cold_start_timeout_sec` in `system_config.yaml` defaults to 30s. A fresh boot needs 60-90s for the arm to reach IDLE after `power on`. Symptom: `[FAIL] Cold Start - did not reach IDLE (mode=POWER_OFF)` even though a manual `power on` via `nc ... 29999` works fine a few seconds later.
+
+- **Why:** On a cold mains cycle the arm's joint boards initialize slowly; the Dashboard replies "Powering on" immediately but the mode transition to IDLE lags.
+- **How to apply:** If the user hits this failure, suggest bumping `cold_start_timeout_sec` to 90.0 before chasing other causes.
+
+**First boot after mains cycle requires the teach pendant once.** PolyScope shows a "Confirm Safety Configuration" popup that blocks Dashboard `power on` silently (no error) until dismissed. Pendant-free cold starts only work on subsequent boots within the same mains session.
+
+- **Why:** UR safety policy — the pendant is the only sanctioned way to acknowledge safety config. Not exposed via Dashboard.
+- **How to apply:** If Cold Start fails with `did not reach IDLE` right after a mains cycle, ask if the pendant safety popup was dismissed before diagnosing timeout issues. Long-term pendant-free operation: keep mains on and use PolyScope's soft power-off instead of cutting mains.

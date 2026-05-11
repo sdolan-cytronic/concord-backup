@@ -1,0 +1,1 @@
+async function e(e,...t){let[n]=t,r={type:e,payload:n,id:crypto.randomUUID(),timestamp:Date.now()};try{return await chrome.runtime.sendMessage(r)}catch(e){return{success:!1,error:e instanceof Error?e.message:`Failed to send message`}}}export{e as t};

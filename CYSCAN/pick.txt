@@ -1,0 +1,9 @@
+curl -X POST http://localhost:5000/api/line_item \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "sku":"TEST",
+    "quantity":1,
+    "pick_current":1,
+    "pick_total":1,
+    "zpl_data_base64":"XlhBCl5GTzUwLDUwXkEwTiw0MCw0MF5GRFRFU1QgTEFCRUxeRlMKXkZPNTAsMTIwXkJZM15CQ04sODAsWSxOLE5eRkQxMjM0NTY3ODleRlMKXkZPNTAsMjQwXkEwTiwyOCwyOF5GRFNLVTogVEVTVCAgUVRZOiAxXkZTCl5YWg=="
+  }'

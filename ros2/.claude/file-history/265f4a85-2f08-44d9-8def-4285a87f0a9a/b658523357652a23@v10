@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""
+Training Image Upload Server
+
+Receives color + depth image pairs with metadata from CyPick image_capture_node.
+Saves to disk organized by date and machine ID.
+
+Usage:
+    python3 server.py                        # defaults: port 9090, saves to ./data
+    python3 server.py --port 9090 --data-dir /mnt/training-data
+
+API:
+    POST /api/upload
+        multipart/form-data with:
+          - color: PNG file
+          - depth: PNG file
+          - metadata: JSON string with timestamp, machine_id, machine_ip, intrinsics
+
+    GET /api/stats
+        Returns upload counts and disk usage.
+
+    GET /api/browse?date=2026-03-28&machine=hostname
+        Returns list of capture entries for a given date/machine.
+
+Storage layout:
+    data/
+      2026-03-28/
+        hostname/
+          001_color.png
+          001_depth.png
+          001_meta.json
+          002_color.png
+          ...
+"""
+
+import argparse
+import io
+import json
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+
+from collections import deque
+from threading import Lock, Event
+
+import cv2
+import numpy as np
+from flask import Flask, request, jsonify, send_from_directory, Response
+
+app = Flask(__name__)
+
+DATA_DIR = Path('./data')
+PICKS_DIR = Path('./data/picks')
+EVENTS_DIR = Path('./data/events')
+
+# In-memory ring buffer of recent uploads (shared across requests)
+_recent_lock = Lock()
+_recent_uploads = deque(maxlen=500)
+_recent_picks = deque(maxlen=500)
+
+# Pending error events: event_id -> {data, threading.Event, action}
+_events_lock = Lock()
+_pending_events = {}  # event_id -> {'data': dict, 'gate': Event, 'action': None|str}
+
+
+def _today():
+    return datetime.utcnow().strftime('%Y-%m-%d')
+
+
+def _next_index(capture_dir):
+    """Find the next sequential index in the capture directory."""
+    existing = [f.stem.split('_')[0] for f in capture_dir.glob('*_color.png')]
+    indices = []
+    for name in existing:
+        try:
+            indices.append(int(name))
+        except ValueError:
+            pass
+    return max(indices, default=0) + 1
+
+
+@app.after_request
+def add_cors(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+    return response
+
+
+@app.route('/api/upload', methods=['POST', 'OPTIONS'])
+def upload():
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    # Validate files
+    if 'color' not in request.files or 'depth' not in request.files:
+        return jsonify(success=False, error='Missing color or depth file'), 400
+
+    color_file = request.files['color']
+    depth_file = request.files['depth']
+
+    # Parse metadata
+    meta_raw = request.form.get('metadata', '{}')
+    try:
+        metadata = json.loads(meta_raw)
+    except json.JSONDecodeError:
+        return jsonify(success=False, error='Invalid metadata JSON'), 400
+
+    # Determine storage path
+    machine_id = metadata.get('machine_id', 'unknown')
+    date_str = metadata.get('timestamp_iso', '').split('T')[0] or _today()
+
+    capture_dir = DATA_DIR / date_str / machine_id
+    capture_dir.mkdir(parents=True, exist_ok=True)
+
+    idx = _next_index(capture_dir)
+    prefix = f'{idx:04d}'
+
+    # Save files
+    color_path = capture_dir / f'{prefix}_color.png'
+    depth_path = capture_dir / f'{prefix}_depth.png'
+    meta_path = capture_dir / f'{prefix}_meta.json'
+
+    color_file.save(str(color_path))
+    depth_file.save(str(depth_path))
+
+    # Enrich metadata and save
+    metadata['index'] = idx
+    metadata['saved_at'] = time.time()
+    metadata['color_file'] = str(color_path.relative_to(DATA_DIR))
+    metadata['depth_file'] = str(depth_path.relative_to(DATA_DIR))
+    meta_path.write_text(json.dumps(metadata, indent=2))
+
+    print(f'[UPLOAD] #{idx} from {machine_id} — {color_path}')
+
+    # Push to live feed ring buffer
+    entry = {
+        'index': idx,
+        'date': date_str,
+        'machine_id': machine_id,
+        'machine_ip': metadata.get('machine_ip', ''),
+        'timestamp_iso': metadata.get('timestamp_iso', ''),
+        'received_at': time.time(),
+        'color_file': str(color_path.relative_to(DATA_DIR)),
+        'depth_file': str(depth_path.relative_to(DATA_DIR)),
+    }
+    with _recent_lock:
+        _recent_uploads.appendleft(entry)
+
+    return jsonify(
+        success=True,
+        index=idx,
+        date=date_str,
+        machine_id=machine_id,
+        color_file=str(color_path.relative_to(DATA_DIR)),
+        depth_file=str(depth_path.relative_to(DATA_DIR)),
+    )
+
+
+# ============================================================
+# PICK RECORDING ENDPOINT
+# ============================================================
+def _next_pick_index(pick_dir):
+    existing = [f.stem.split('_')[0] for f in pick_dir.glob('*_pick.json')]
+    indices = []
+    for name in existing:
+        try:
+            indices.append(int(name))
+        except ValueError:
+            pass
+    return max(indices, default=0) + 1
+
+
+@app.route('/api/pick', methods=['POST', 'OPTIONS'])
+def upload_pick():
+    """Receive a pick recording bundle from pick_recorder node."""
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    meta_raw = request.form.get('metadata', '{}')
+    try:
+        metadata = json.loads(meta_raw)
+    except json.JSONDecodeError:
+        return jsonify(success=False, error='Invalid metadata JSON'), 400
+
+    machine_id = metadata.get('machine_id', 'unknown')
+    date_str = metadata.get('start_iso', '').split('T')[0] or _today()
+
+    pick_dir = PICKS_DIR / date_str / machine_id
+    pick_dir.mkdir(parents=True, exist_ok=True)
+
+    idx = _next_pick_index(pick_dir)
+    prefix = f'{idx:04d}'
+
+    # Save images if present
+    color_rel = ''
+    depth_rel = ''
+    if 'color' in request.files:
+        color_path = pick_dir / f'{prefix}_color.png'
+        request.files['color'].save(str(color_path))
+        color_rel = str(color_path.relative_to(DATA_DIR))
+
+    if 'depth' in request.files:
+        depth_path = pick_dir / f'{prefix}_depth.png'
+        request.files['depth'].save(str(depth_path))
+        depth_rel = str(depth_path.relative_to(DATA_DIR))
+
+    # Enrich and save metadata
+    metadata['pick_index'] = idx
+    metadata['saved_at'] = time.time()
+    metadata['color_file'] = color_rel
+    metadata['depth_file'] = depth_rel
+
+    pick_path = pick_dir / f'{prefix}_pick.json'
+    pick_path.write_text(json.dumps(metadata, indent=2))
+
+    outcome = metadata.get('outcome', '?')
+    duration = metadata.get('duration_sec', 0)
+    n_dets = len(metadata.get('detections', []))
+    print(f'[PICK] #{idx} from {machine_id} — {outcome} ({duration}s, {n_dets} dets)')
+
+    # Push to live feed
+    entry = {
+        'pick_index': idx,
+        'date': date_str,
+        'machine_id': machine_id,
+        'machine_ip': metadata.get('machine_ip', ''),
+        'outcome': outcome,
+        'duration_sec': duration,
+        'num_detections': n_dets,
+        'start_iso': metadata.get('start_iso', ''),
+        'received_at': time.time(),
+        'color_file': color_rel,
+        'depth_file': depth_rel,
+        'grip_events': metadata.get('grip_events', []),
+        'detections': metadata.get('detections', []),
+        'ros_logs': metadata.get('ros_logs', []),
+    }
+    with _recent_lock:
+        _recent_picks.appendleft(entry)
+
+    return jsonify(success=True, pick_index=idx, outcome=outcome)
+
+
+@app.route('/api/picks/recent', methods=['GET'])
+def recent_picks():
+    """Return recent pick recordings."""
+    limit = min(int(request.args.get('limit', 100)), 500)
+    since = float(request.args.get('since', 0))
+    with _recent_lock:
+        if since > 0:
+            items = [e for e in _recent_picks if e['received_at'] > since]
+        else:
+            items = list(_recent_picks)[:limit]
+    return jsonify(success=True, picks=items)
+
+
+@app.route('/api/picks/browse', methods=['GET'])
+def browse_picks():
+    """List picks for a date/machine. Returns metadata for each."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+    date_dir = PICKS_DIR / date
+    if not date_dir.exists():
+        return jsonify(success=True, picks=[], machines=[])
+
+    machines = [d.name for d in sorted(date_dir.iterdir()) if d.is_dir()]
+    picks_out = []
+    target_dirs = [date_dir / machine] if machine else [date_dir / m for m in machines]
+
+    for mdir in target_dirs:
+        if not mdir.is_dir():
+            continue
+        for pf in sorted(mdir.glob('*_pick.json')):
+            try:
+                p = json.loads(pf.read_text())
+                p['_machine'] = mdir.name
+                picks_out.append(p)
+            except Exception:
+                pass
+
+    return jsonify(success=True, machines=machines, picks=picks_out)
+
+
+@app.route('/api/picks/download/<date>/<machine>/<int:index>')
+def download_pick(date, machine, index):
+    """Download a pick bundle as a zip file."""
+    import zipfile
+    pick_dir = PICKS_DIR / date / machine
+    prefix = f'{index:04d}'
+
+    pick_json = pick_dir / f'{prefix}_pick.json'
+    if not pick_json.exists():
+        return jsonify(success=False, error='Pick not found'), 404
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for f in pick_dir.glob(f'{prefix}_*'):
+            zf.write(f, f.name)
+    buf.seek(0)
+
+    filename = f'pick_{date}_{machine}_{prefix}.zip'
+    return Response(
+        buf.getvalue(),
+        mimetype='application/zip',
+        headers={'Content-Disposition': f'attachment; filename={filename}'},
+    )
+
+
+@app.route('/api/stats', methods=['GET'])
+def stats():
+    """Return upload stats: total count, per-date counts, disk usage."""
+    total = 0
+    dates = {}
+    total_bytes = 0
+
+    if DATA_DIR.exists():
+        for date_dir in sorted(DATA_DIR.iterdir()):
+            if not date_dir.is_dir():
+                continue
+            date_count = 0
+            for machine_dir in date_dir.iterdir():
+                if not machine_dir.is_dir():
+                    continue
+                count = len(list(machine_dir.glob('*_color.png')))
+                date_count += count
+                for f in machine_dir.iterdir():
+                    total_bytes += f.stat().st_size
+            dates[date_dir.name] = date_count
+            total += date_count
+
+    return jsonify(
+        success=True,
+        total_captures=total,
+        dates=dates,
+        disk_usage_mb=round(total_bytes / (1024 * 1024), 1),
+    )
+
+
+@app.route('/api/browse', methods=['GET'])
+def browse():
+    """List captures for a given date and optionally machine."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+
+    date_dir = DATA_DIR / date
+    if not date_dir.exists():
+        return jsonify(success=True, captures=[], machines=[])
+
+    machines = [d.name for d in sorted(date_dir.iterdir()) if d.is_dir()]
+
+    captures = []
+    target_dirs = [date_dir / machine] if machine else [date_dir / m for m in machines]
+
+    for mdir in target_dirs:
+        if not mdir.is_dir():
+            continue
+        for meta_file in sorted(mdir.glob('*_meta.json')):
+            try:
+                meta = json.loads(meta_file.read_text())
+                meta['_machine'] = mdir.name
+                captures.append(meta)
+            except Exception:
+                pass
+
+    return jsonify(success=True, machines=machines, captures=captures)
+
+
+@app.route('/api/recent', methods=['GET'])
+def recent():
+    """Return the N most recent uploads (default 100). Used by live dashboard."""
+    limit = min(int(request.args.get('limit', 100)), 500)
+    since = float(request.args.get('since', 0))  # unix timestamp — only return newer
+    with _recent_lock:
+        if since > 0:
+            items = [e for e in _recent_uploads if e['received_at'] > since]
+        else:
+            items = list(_recent_uploads)[:limit]
+    return jsonify(success=True, uploads=items)
+
+
+@app.route('/api/machines', methods=['GET'])
+def machines():
+    """Return per-machine summary: latest capture, total count, IP."""
+    date = request.args.get('date', _today())
+    date_dir = DATA_DIR / date
+    result = {}
+    if date_dir.exists():
+        for mdir in sorted(date_dir.iterdir()):
+            if not mdir.is_dir():
+                continue
+            metas = sorted(mdir.glob('*_meta.json'))
+            count = len(metas)
+            latest = {}
+            if metas:
+                try:
+                    latest = json.loads(metas[-1].read_text())
+                except Exception:
+                    pass
+            result[mdir.name] = {
+                'count': count,
+                'latest_color': latest.get('color_file', ''),
+                'latest_depth': latest.get('depth_file', ''),
+                'latest_time': latest.get('timestamp_iso', ''),
+                'machine_ip': latest.get('machine_ip', ''),
+            }
+    return jsonify(success=True, date=date, machines=result)
+
+
+@app.route('/data/<path:filepath>')
+def serve_image(filepath):
+    """Serve saved images directly."""
+    return send_from_directory(str(DATA_DIR), filepath)
+
+
+@app.route('/thumb/<path:filepath>')
+def serve_thumb(filepath):
+    """Serve a resized thumbnail (default 320px wide). Much faster for grids."""
+    width = int(request.args.get('w', 320))
+    full_path = DATA_DIR / filepath
+    if not full_path.exists():
+        return 'Not found', 404
+    img = cv2.imread(str(full_path), cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return 'Unreadable image', 500
+    h, w_orig = img.shape[:2]
+    scale = width / w_orig
+    thumb = cv2.resize(img, (width, int(h * scale)), interpolation=cv2.INTER_AREA)
+    _, buf = cv2.imencode('.jpg', thumb, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    return Response(buf.tobytes(), mimetype='image/jpeg')
+
+
+@app.route('/')
+def root():
+    """Data-only server — no UI. Returns simple info."""
+    return jsonify(
+        service='training-upload-server',
+        role='data collection and storage',
+        note='HTML pages moved to dashboard-server and operations-server',
+        endpoints=[
+            'POST /api/upload',
+            'POST /api/pick',
+            'GET  /api/picks/recent',
+            'GET  /api/picks/browse',
+            'GET  /api/picks/metrics',
+            'GET  /api/picks/download/<date>/<machine>/<index>',
+            'POST /api/events',
+            'POST /api/events/<id>/resolve',
+            'GET  /api/events/pending',
+            'GET  /api/events/recent',
+            'GET  /api/recent',
+            'GET  /api/stats',
+            'GET  /api/machines',
+            'GET  /data/<path>',
+            'GET  /thumb/<path>',
+        ],
+    )
+
+
+# ============================================================
+# ERROR EVENTS
+# ============================================================
+
+def _next_event_id(event_dir):
+    existing = [f.stem.split('_')[0] for f in event_dir.glob('evt_*.json')]
+    indices = []
+    for name in existing:
+        try:
+            indices.append(int(name))
+        except ValueError:
+            pass
+    return max(indices, default=0) + 1
+
+
+@app.route('/api/events', methods=['POST', 'OPTIONS'])
+def create_event():
+    """Receive an error event from auto_pick. BLOCKS until operator resolves."""
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    data = request.get_json() or {}
+    error_code = data.get('error_code', 'UNKNOWN')
+    machine_id = data.get('machine_id', 'unknown')
+    pick_number = data.get('pick_number', 0)
+    timestamp = data.get('timestamp', datetime.utcnow().isoformat() + 'Z')
+    context = data.get('context', {})
+    date_str = timestamp.split('T')[0] if 'T' in timestamp else _today()
+
+    # Save to disk
+    event_dir = EVENTS_DIR / date_str / machine_id
+    event_dir.mkdir(parents=True, exist_ok=True)
+    idx = _next_event_id(event_dir)
+    event_id = f'{idx:04d}'
+
+    event = {
+        'event_id': event_id,
+        'error_code': error_code,
+        'status': 'pending',
+        'action': None,
+        'machine_id': machine_id,
+        'pick_number': pick_number,
+        'timestamp': timestamp,
+        'resolved_at': None,
+        'resolution_sec': None,
+        'context': context,
+    }
+
+    event_path = event_dir / f'evt_{event_id}.json'
+    event_path.write_text(json.dumps(event, indent=2))
+    print(f'[EVENT] {error_code} from {machine_id} pick #{pick_number}')
+
+    # Create gate and register as pending
+    gate = Event()
+    with _events_lock:
+        _pending_events[event_id] = {
+            'data': event,
+            'gate': gate,
+            'action': None,
+            'path': str(event_path),
+        }
+
+    # BLOCK until operator resolves (or timeout after 10 min)
+    gate.wait(timeout=600)
+
+    with _events_lock:
+        entry = _pending_events.pop(event_id, None)
+
+    action = entry['action'] if entry and entry['action'] else 'abort'
+
+    # Update file on disk
+    event['status'] = 'resolved'
+    event['action'] = action
+    event['resolved_at'] = datetime.utcnow().isoformat() + 'Z'
+    start = datetime.fromisoformat(timestamp.replace('Z', '+00:00')) if timestamp.endswith('Z') else datetime.fromisoformat(timestamp)
+    try:
+        event['resolution_sec'] = round(time.time() - start.timestamp())
+    except Exception:
+        event['resolution_sec'] = 0
+    event_path.write_text(json.dumps(event, indent=2))
+
+    return jsonify(action=action)
+
+
+@app.route('/api/events/<event_id>/resolve', methods=['POST', 'OPTIONS'])
+def resolve_event(event_id):
+    """Operator presses Fixed or Abort on the stats page."""
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    data = request.get_json() or {}
+    action = data.get('action', 'abort')
+    if action not in ('fixed', 'abort'):
+        return jsonify(success=False, error='action must be fixed or abort'), 400
+
+    with _events_lock:
+        entry = _pending_events.get(event_id)
+        if not entry:
+            return jsonify(success=False, error='No pending event with that ID'), 404
+        entry['action'] = action
+        entry['gate'].set()  # unblocks the waiting POST /api/events
+
+    print(f'[EVENT] {event_id} resolved: {action}')
+    return jsonify(success=True, event_id=event_id, action=action)
+
+
+@app.route('/api/events/pending', methods=['GET'])
+def pending_events():
+    """Return any pending (unresolved) events. Used by stats page to show banner."""
+    machine = request.args.get('machine', '')
+    with _events_lock:
+        pending = []
+        for eid, entry in _pending_events.items():
+            d = entry['data']
+            if machine and d.get('machine_id') != machine:
+                continue
+            pending.append(d)
+    return jsonify(success=True, events=pending)
+
+
+@app.route('/api/events/recent', methods=['GET'])
+def recent_events():
+    """Return today's resolved + pending events for the history table."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+    date_dir = EVENTS_DIR / date
+    events = []
+    if date_dir.exists():
+        target_dirs = [date_dir / machine] if machine else [
+            d for d in sorted(date_dir.iterdir()) if d.is_dir()]
+        for mdir in target_dirs:
+            if not mdir.is_dir():
+                continue
+            for ef in sorted(mdir.glob('evt_*.json')):
+                try:
+                    events.append(json.loads(ef.read_text()))
+                except Exception:
+                    pass
+    return jsonify(success=True, events=events)
+
+
+@app.route('/api/picks/metrics', methods=['GET'])
+def pick_metrics():
+    """Compute performance metrics from pick data for a date range."""
+    date = request.args.get('date', _today())
+    machine = request.args.get('machine', '')
+
+    # Gather all picks for the date
+    date_dir = PICKS_DIR / date
+    picks = []
+    if date_dir.exists():
+        target_dirs = [date_dir / machine] if machine else [
+            d for d in sorted(date_dir.iterdir()) if d.is_dir()]
+        for mdir in target_dirs:
+            if not mdir.is_dir():
+                continue
+            for pf in sorted(mdir.glob('*_pick.json')):
+                try:
+                    picks.append(json.loads(pf.read_text()))
+                except Exception:
+                    pass
+
+    total = len(picks)
+    successes = sum(1 for p in picks if p.get('outcome') == 'success')
+    failures = total - successes
+
+    # Pick rate / cycle time
+    durations = [p.get('duration_sec', 0) for p in picks if p.get('duration_sec')]
+    avg_cycle = round(sum(durations) / len(durations), 1) if durations else 0
+    picks_per_hour = round(3600 / avg_cycle) if avg_cycle > 0 else 0
+
+    # Drop rate (failed grip = grip_events with quality 0 or empty)
+    grip_failures = 0
+    grip_lost_transit = 0
+    for p in picks:
+        grips = p.get('grip_events', [])
+        if p.get('outcome') == 'fail':
+            state_log = p.get('state_log', [])
+            last_to = state_log[-1].get('to', 0) if state_log else 0
+            if last_to == 15:  # bad grip at bin
+                grip_failures += 1
+            elif last_to == 21:  # lost in transit
+                grip_lost_transit += 1
+
+    # Vision stats — picks with 0 detections
+    vision_failures = 0
+    total_detections = 0
+    for p in picks:
+        dets = p.get('detections', [])
+        total_detections += len(dets)
+        if len(dets) == 0 and p.get('outcome') == 'fail':
+            vision_failures += 1
+
+    # Uptime — first to last pick time span
+    start_times = [p.get('start_time', 0) for p in picks if p.get('start_time')]
+    uptime_sec = (max(start_times) - min(start_times)) if len(start_times) >= 2 else 0
+
+    # Per-hour breakdown
+    hourly = {}
+    for p in picks:
+        iso = p.get('start_iso', '')
+        if 'T' in iso:
+            hour = iso.split('T')[1][:2]
+            h = hourly.setdefault(hour, {'success': 0, 'fail': 0})
+            if p.get('outcome') == 'success':
+                h['success'] += 1
+            else:
+                h['fail'] += 1
+
+    # Success streak
+    streak = 0
+    max_streak = 0
+    for p in picks:
+        if p.get('outcome') == 'success':
+            streak += 1
+            max_streak = max(max_streak, streak)
+        else:
+            streak = 0
+
+    # Event-based error counts (from /data/events/)
+    event_dir = EVENTS_DIR / date
+    drop_events = 0
+    vision_events = 0
+    autobagger_events = 0
+    if event_dir.exists():
+        target_dirs = [event_dir / machine] if machine else [
+            d for d in sorted(event_dir.iterdir()) if d.is_dir()]
+        for mdir in target_dirs:
+            if not mdir.is_dir():
+                continue
+            for ef in sorted(mdir.glob('evt_*.json')):
+                try:
+                    ev = json.loads(ef.read_text())
+                    code = ev.get('error_code', '')
+                    if code == 'DROP':
+                        drop_events += 1
+                    elif code == 'BIN_EMPTY':
+                        vision_events += 1
+                    elif code == 'AUTOBAGGER':
+                        autobagger_events += 1
+                except Exception:
+                    pass
+
+    metrics = {
+        'date': date,
+        'total_picks': total,
+        'successes': successes,
+        'failures': failures,
+        'success_rate': round(successes / total * 100, 1) if total > 0 else 0,
+        'avg_cycle_sec': avg_cycle,
+        'picks_per_hour': picks_per_hour,
+        'grip_failures': grip_failures,
+        'grip_failures_per_100': round(grip_failures / total * 100, 1) if total > 0 else 0,
+        'grip_lost_transit': grip_lost_transit,
+        'grip_lost_transit_per_100': round(grip_lost_transit / total * 100, 1) if total > 0 else 0,
+        'vision_failures': vision_failures,
+        'vision_failure_per_100': round(vision_failures / total * 100, 1) if total > 0 else 0,
+        'total_detections': total_detections,
+        'uptime_sec': round(uptime_sec),
+        'uptime_hours': round(uptime_sec / 3600, 1),
+        'hourly': hourly,
+        'max_success_streak': max_streak,
+        'current_streak': streak,
+        'drop_events': drop_events,
+        'drop_events_pct': round(drop_events / total * 100, 1) if total > 0 else 0,
+        'vision_events': vision_events,
+        'vision_events_pct': round(vision_events / total * 100, 1) if total > 0 else 0,
+        'autobagger_events': autobagger_events,
+        'autobagger_events_pct': round(autobagger_events / total * 100, 1) if total > 0 else 0,
+    }
+    return jsonify(success=True, metrics=metrics)
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify(status='ok', data_dir=str(DATA_DIR.resolve()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Training Image Upload Server')
+    parser.add_argument('--port', type=int, default=9090, help='Port to listen on')
+    parser.add_argument('--host', default='0.0.0.0', help='Host to bind to')
+    parser.add_argument('--data-dir', default='./data', help='Directory to save uploads')
+    args = parser.parse_args()
+
+    global DATA_DIR, PICKS_DIR, EVENTS_DIR
+    DATA_DIR = Path(args.data_dir)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PICKS_DIR = DATA_DIR / 'picks'
+    PICKS_DIR.mkdir(parents=True, exist_ok=True)
+    EVENTS_DIR = DATA_DIR / 'events'
+    EVENTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    print(f'Training Upload Server starting on http://{args.host}:{args.port}')
+    print(f'Data directory: {DATA_DIR.resolve()}')
+    app.run(host=args.host, port=args.port, debug=False, threaded=True)
+
+
+if __name__ == '__main__':
+    main()

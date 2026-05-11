@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+
+import rclpy
+from rclpy.node import Node
+from cypick_msgs.srv import DetectedObjects
+from cypick_msgs.msg import Detection
+from cypick_msgs.srv import BestPick
+import time
+
+# For log publishing to observer
+from std_msgs.msg import Header
+from cypick_msgs.msg import BestPickObservation
+from geometry_msgs.msg import Pose
+
+
+class BestPickServer(Node):
+    def __init__(self):
+        super().__init__('best_pick_server')
+        from cypick.version import log_version_banner
+        log_version_banner(self)
+
+        # --- Declare all ROS 2 parameters ---
+        def _p(name, default):
+            self.declare_parameter(name, default)
+            return self.get_parameter(name).value
+
+        self.config = {
+            'end_effector_width': _p('robot_motion.end_effector_width', 0.050),
+            'floor':       _p('workspace.floor', -0.204),
+            'ceiling':     _p('workspace.ceiling', 0.23),
+            'x_min_limit': _p('workspace.x_min_limit', -0.273),
+            'x_max_limit': _p('workspace.x_max_limit',  0.269),
+            'y_min_limit': _p('workspace.y_min_limit',  0.424),
+            'y_max_limit': _p('workspace.y_max_limit',  0.742),
+        }
+
+        # Size gate parameters (set by service request)
+        self.expected_width = 0.0
+        self.expected_length = 0.0
+        self.tolerance_pct = 0.0
+        self.units = ''
+
+        # SKU filter — when non-empty, only detections with matching class_id
+        # are considered. Set live via ROS parameter from the dashboard.
+        self.sku_filter = _p('best_pick.sku_filter', '')
+
+        # Client for detection service (don't block — check lazily)
+        self.detection_client = self.create_client(DetectedObjects, 'get_detections')
+        self._detection_ready = False
+
+        # Register best pick service immediately so it's always discoverable
+        self.best_pick_srv = self.create_service(
+            BestPick,
+            'get_best_pick',
+            self.get_best_pick_callback
+        )
+        self.get_logger().info('Best pick server ready on "get_best_pick"')
+
+        # Observation publisher
+        self.obs_pub = self.create_publisher(BestPickObservation, '~/observation', 10)
+
+        # Live-update callback for sku_filter (and any other live params)
+        self.add_on_set_parameters_callback(self._on_params_changed)
+
+        # Check detection service in background timer
+        self._detect_check_timer = self.create_timer(2.0, self._check_detection_service)
+
+    def _on_params_changed(self, params):
+        from rcl_interfaces.msg import SetParametersResult
+        for p in params:
+            if p.name == 'best_pick.sku_filter':
+                self.sku_filter = str(p.value or '').strip()
+                self.get_logger().info(f'Live update: sku_filter -> "{self.sku_filter}"')
+        return SetParametersResult(successful=True)
+
+    def _check_detection_service(self):
+        if self.detection_client.service_is_ready():
+            self._detection_ready = True
+            self.get_logger().info('Detection service is available')
+            self._detect_check_timer.cancel()
+
+    # ---------------- Service ----------------
+    def get_best_pick_callback(self, request: BestPick.Request, response: BestPick.Response):
+        self.get_logger().info('------------------------------------------')
+        self.get_logger().info(
+            f'Best-pick request: ew={getattr(request,"expected_width",0.0)}, '
+            f'el={getattr(request,"expected_length",0.0)}, '
+            f'tol={getattr(request,"tolerance_pct",0.0)}, '
+            f'units="{getattr(request,"units","")}"'
+        )
+
+        if not self._detection_ready:
+            # Check one more time in case it just came up
+            if self.detection_client.service_is_ready():
+                self._detection_ready = True
+            else:
+                response.success = False
+                response.message = 'Detection service not yet available (still initializing)'
+                self.get_logger().warn('Detection service not ready, rejecting request')
+                return response
+
+        # Size gate parameters (per-request, not cached)
+        self.expected_width = float(getattr(request, 'expected_width', 0.0) or 0.0)
+        self.expected_length = float(getattr(request, 'expected_length', 0.0) or 0.0)
+        self.tolerance_pct = float(getattr(request, 'tolerance_pct', 0.0) or 0.0)
+        self.units = str(getattr(request, 'units', '') or '')
+
+        # 1) Call detection service
+        try:
+            det_resp = self.call_detection_service_sync()
+        except Exception as e:
+            self.get_logger().warn(f'Error calling detection service: {e}')
+            response.success = False
+            response.message = f'Error: {e}'
+            response.detection = Detection()
+            return response
+
+        if not det_resp or not det_resp.success:
+            response.success = False
+            response.message = getattr(det_resp, 'message', 'Detection failed')
+            self.get_logger().warn(f'Detection service failed: {response.message}')
+            response.detection = Detection()
+            return response
+
+        if not det_resp.detections:
+            response.success = False
+            response.message = 'No suitable objects found'
+            self.get_logger().warn('--no predictions found, returning failure')
+            response.detection = Detection()
+            return response
+
+        # Optional SKU filter — only keep detections whose class_id matches
+        candidates = det_resp.detections
+        if self.sku_filter:
+            filtered = [d for d in candidates if str(d.class_id) == self.sku_filter]
+            self.get_logger().info(
+                f'SKU filter "{self.sku_filter}": {len(filtered)}/{len(candidates)} kept')
+            if not filtered:
+                response.success = False
+                response.message = f'No detections match SKU "{self.sku_filter}"'
+                response.detection = Detection()
+                return response
+            det_resp.detections = filtered
+
+        # 2) Filter by safety and dimension checks
+        self.get_logger().info(f'Got {len(det_resp.detections)} detections, filtering...')
+        safe_detections = []
+        fail_reasons = []
+        for d in det_resp.detections:
+            reason = self.safety_check_reason(d.base_x, d.base_y, d.base_z)
+            if reason:
+                fail_reasons.append(f'{d.class_id}@({d.base_x:.3f},{d.base_y:.3f},{d.base_z:.3f}): {reason}')
+                continue
+            reason = self.dimension_check_reason(d)
+            if reason:
+                fail_reasons.append(f'{d.class_id}@({d.base_x:.3f},{d.base_y:.3f},{d.base_z:.3f}): {reason}')
+                continue
+            safe_detections.append(d)
+
+        if not safe_detections:
+            response.success = False
+            reasons_str = '; '.join(fail_reasons)
+            response.message = f'No detections passed checks ({len(det_resp.detections)} rejected): {reasons_str}'
+            self.get_logger().warn(response.message)
+            response.detection = Detection()
+            return response
+
+        # 3) Pick the highest item (max base_z = most accessible from above)
+        best = max(safe_detections, key=lambda d: d.base_z)
+
+        # Populate pose field from base_x/y/z
+        best.pose = Pose()
+        best.pose.position.x = float(best.base_x)
+        best.pose.position.y = float(best.base_y)
+        best.pose.position.z = float(best.base_z)
+        best.pose.orientation.w = 1.0
+
+        response.success = True
+        response.message = 'Best pick found'
+        response.detection = best
+        self.get_logger().info(
+            f'Best pick: ({best.base_x:.3f}, {best.base_y:.3f}, {best.base_z:.3f}), '
+            f'conf={best.confidence:.3f}, {len(safe_detections)} safe of {len(det_resp.detections)} total'
+        )
+        return response
+
+    def call_detection_service_sync(self):
+        """Call the detection service using a temporary node"""
+        self.get_logger().info('Requesting object detections...')
+        temp_node_name = f'temp_detection_client_{int(time.time())}'
+
+        try:
+            temp_node = Node(temp_node_name)
+            temp_client = temp_node.create_client(DetectedObjects, '/get_detections')
+
+            if not temp_client.wait_for_service(timeout_sec=5.0):
+                raise RuntimeError("Detection service not available")
+
+            request = DetectedObjects.Request()
+            future = temp_client.call_async(request)
+
+            timeout_count = 0
+            while not future.done() and timeout_count < 200:
+                rclpy.spin_once(temp_node, timeout_sec=0.1)
+                timeout_count += 1
+
+            if not future.done():
+                raise TimeoutError("Detection service call timed out")
+
+            result = future.result()
+            self.get_logger().info('Got detection response successfully')
+            temp_node.destroy_node()
+            return result
+
+        except Exception as e:
+            self.get_logger().error(f'Error in detection service call: {str(e)}')
+            raise
+
+    def safety_check(self, x, y, z):
+        return self.safety_check_reason(x, y, z) is None
+
+    def _refresh_config(self):
+        """Re-read workspace params so runtime changes take effect."""
+        def _p(name, default):
+            try:
+                return self.get_parameter(name).value
+            except Exception:
+                return default
+        self.config = {
+            'end_effector_width': _p('robot_motion.end_effector_width', self.config.get('end_effector_width', 0.050)),
+            'floor':       _p('workspace.floor', self.config.get('floor', -0.204)),
+            'ceiling':     _p('workspace.ceiling', self.config.get('ceiling', 0.23)),
+            'x_min_limit': _p('workspace.x_min_limit', self.config.get('x_min_limit', -0.273)),
+            'x_max_limit': _p('workspace.x_max_limit', self.config.get('x_max_limit', 0.269)),
+            'y_min_limit': _p('workspace.y_min_limit', self.config.get('y_min_limit', 0.424)),
+            'y_max_limit': _p('workspace.y_max_limit', self.config.get('y_max_limit', 0.742)),
+        }
+
+    def safety_check_reason(self, x, y, z):
+        """Return failure reason string, or None if safe."""
+        self._refresh_config()
+        g = self.config.get('end_effector_width', 0.050) / 2.0
+        if z < self.config['floor']:
+            return f'Z {z:.3f} < floor {self.config["floor"]:.3f}'
+        if z > self.config['ceiling']:
+            return f'Z {z:.3f} > ceiling {self.config["ceiling"]:.3f}'
+        if x + g > self.config['x_max_limit']:
+            return f'X {x:.3f} > x_max {self.config["x_max_limit"]:.3f}'
+        if x - g < self.config['x_min_limit']:
+            return f'X {x:.3f} < x_min {self.config["x_min_limit"]:.3f}'
+        if y - g < self.config['y_min_limit']:
+            return f'Y {y:.3f} < y_min {self.config["y_min_limit"]:.3f}'
+        if y + g > self.config['y_max_limit']:
+            return f'Y {y:.3f} > y_max {self.config["y_max_limit"]:.3f}'
+        return None
+
+    def dimension_check(self, detection):
+        return self.dimension_check_reason(detection) is None
+
+    def dimension_check_reason(self, detection):
+        """Return failure reason string, or None if dimensions OK."""
+        if self.expected_width <= 0.0 or self.units not in ['mm', 'in', 'm']:
+            return None  # Size gate disabled
+
+        if self.units == 'mm':
+            exp_w = self.expected_width / 1000.0
+            exp_l = self.expected_length / 1000.0
+        elif self.units == 'in':
+            exp_w = self.expected_width * 0.0254
+            exp_l = self.expected_length * 0.0254
+        else:
+            exp_w = self.expected_width
+            exp_l = self.expected_length
+
+        tolerance = self.tolerance_pct / 100.0
+        expected_sorted = sorted([exp_w, exp_l])
+        physical_sorted = sorted([detection.physical_width, detection.physical_height])
+
+        min_match = abs(physical_sorted[0] - expected_sorted[0]) <= (expected_sorted[0] * tolerance)
+        max_match = abs(physical_sorted[1] - expected_sorted[1]) <= (expected_sorted[1] * tolerance)
+
+        if not (min_match and max_match):
+            return (f'size ({physical_sorted[0]:.3f}x{physical_sorted[1]:.3f}m) '
+                    f'!= expected ({expected_sorted[0]:.3f}x{expected_sorted[1]:.3f}m) tol={tolerance:.1%}')
+        return None
+
+
+def main(args=None):
+    from cypick.singleton import acquire_lock
+    acquire_lock('best_pick_server')
+    rclpy.init(args=args)
+    node = BestPickServer()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

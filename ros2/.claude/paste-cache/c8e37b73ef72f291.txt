@@ -1,0 +1,40 @@
+
+Drop rate — grasp to central bin <= 5 per 100 <= 2 per 100
+Drop rate — central to bagger <= 4 per 100 <= 1 per 100
+VISION SYSTEM
+Metric Phase 1 gate Dallas target
+Vision failure rate <= 10 per 100 <= 4 per 100
+Empty bin false positive rate <= 2 per 100 <= 1 per 100
+Bin depletion failure threshold Identify the number Becomes replenish trigger
+OPERATOR EFFICIENCY
+Metric Phase 1 gate Dallas target
+Operator intervention rate <= 12 per 100 <= 5 per 100
+Avg. intervention resolution time <= 90 sec <= 45 sec
+Arms per operator ratio 1 operator : 1 arm 1 operator : 2+ arms
+Autopack error rate (850HB) <= 5 per 100 <= 2 per 100
+INTERVENTION & SYSTEM INTEGRITY
+Metric Phase 1 gate Dallas target
+Order ID display accuracy 100% correct on all error
+events 100%
+Inventory reconciliation rate 100% after every
+intervention 100%
+Metric Phase 1 gate Dallas target
+Vision failure flow — end to end 100% complete (alert →
+data → clear → resume) 100%
+Drop zone 1 flow — end to end 100% autonomous retry, no
+alert fires 100%
+Drop zone 2 flow — end to end
+100% complete (alert →
+data → clear →
+resume/skip)
+100%
+Autopack continue flow Resume at correct next
+pick, no duplicates/skips 100%
+Autopack abort flow Order stops clean, next
+order unaffected 100%
+System resume accuracy
+Zero skipped or duplicated
+picks after any Continue
+press
+100%
+WMS/OMS order data integrity Zero data mismatches

@@ -1,0 +1,10 @@
+2026/04/16-13:48:30.697 5345b Reusing MANIFEST /home/ros2/.config/google-chrome/Default/shared_proto_db/MANIFEST-000001
+2026/04/16-13:48:30.697 5345b Recovering log #7
+2026/04/16-13:48:30.698 5345b Reusing old log /home/ros2/.config/google-chrome/Default/shared_proto_db/000007.log 
+2026/04/23-13:48:30.783 5345b Level-0 table #11: started
+2026/04/23-13:48:30.786 5345b Level-0 table #11: 111108 bytes OK
+2026/04/23-13:48:30.789 5345b Delete type=0 #7
+2026/05/05-13:48:30.786 53445 Compacting 1@0 + 1@1 files
+2026/05/05-13:48:30.790 53445 Generated table #12@0: 5504 keys, 104144 bytes
+2026/05/05-13:48:30.791 53445 Compacted 1@0 + 1@1 files => 104144 bytes
+2026/05/05-13:48:30.793 53445 compacted to: files[ 0 1 1 0 0 0 0 ]

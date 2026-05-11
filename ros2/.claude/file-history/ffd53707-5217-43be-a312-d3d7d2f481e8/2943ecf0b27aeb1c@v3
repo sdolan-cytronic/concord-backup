@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""
+Intel upload server — receives color+depth PNG pairs, saves to disk.
+One JSON metadata file per capture. Single HTML page to view latest images.
+"""
+
+import argparse
+import json
+import os
+import time
+from pathlib import Path
+
+from flask import Flask, request, jsonify, send_from_directory, Response
+
+app = Flask(__name__)
+DATA_DIR = Path('./data')
+
+
+def _today():
+    return time.strftime('%Y-%m-%d')
+
+
+def _next_index(d):
+    if not d.exists():
+        return 1
+    existing = sorted(d.glob('*_meta.json'))
+    if not existing:
+        return 1
+    try:
+        return int(existing[-1].name.split('_')[0]) + 1
+    except (ValueError, IndexError):
+        return len(existing) + 1
+
+
+@app.after_request
+def cors(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    return response
+
+
+@app.route('/api/upload', methods=['POST', 'OPTIONS'])
+def upload():
+    if request.method == 'OPTIONS':
+        return '', 204
+
+    color = request.files.get('color')
+    depth = request.files.get('depth')
+    raw_meta = request.form.get('metadata', '{}')
+
+    if not color:
+        return jsonify(success=False, error='missing color file'), 400
+
+    try:
+        meta = json.loads(raw_meta)
+    except json.JSONDecodeError:
+        meta = {}
+
+    machine = meta.get('machine_id', 'unknown')
+    tag = meta.get('tag', '')
+    date = _today()
+
+    capture_dir = DATA_DIR / date / machine
+    capture_dir.mkdir(parents=True, exist_ok=True)
+    idx = _next_index(capture_dir)
+    prefix = f'{idx:04d}'
+    if tag:
+        prefix = f'{prefix}_{tag}'
+
+    color_name = f'{prefix}_color.png'
+    depth_name = f'{prefix}_depth.png'
+    meta_name = f'{prefix}_meta.json'
+
+    color.save(capture_dir / color_name)
+    if depth:
+        depth.save(capture_dir / depth_name)
+
+    meta['index'] = idx
+    meta['color_file'] = f'{date}/{machine}/{color_name}'
+    meta['depth_file'] = f'{date}/{machine}/{depth_name}' if depth else ''
+    meta['received_at'] = time.time()
+
+    (capture_dir / meta_name).write_text(json.dumps(meta, indent=2))
+
+    print(f'[{date}] {machine} #{idx} {tag or ""}'.strip())
+    return jsonify(success=True, index=idx, color=color_name)
+
+
+@app.route('/data/<path:filepath>')
+def serve_file(filepath):
+    return send_from_directory(str(DATA_DIR), filepath)
+
+
+@app.route('/api/recent')
+def recent():
+    limit = min(int(request.args.get('limit', 20)), 200)
+    captures = []
+    if DATA_DIR.exists():
+        for date_dir in sorted(DATA_DIR.iterdir(), reverse=True):
+            if not date_dir.is_dir():
+                continue
+            for machine_dir in sorted(date_dir.iterdir(), reverse=True):
+                if not machine_dir.is_dir():
+                    continue
+                for mf in sorted(machine_dir.glob('*_meta.json'), reverse=True):
+                    try:
+                        captures.append(json.loads(mf.read_text()))
+                    except Exception:
+                        pass
+                    if len(captures) >= limit:
+                        break
+            if len(captures) >= limit:
+                break
+    return jsonify(success=True, captures=captures)
+
+
+@app.route('/health')
+def health():
+    return jsonify(status='ok')
+
+
+@app.route('/')
+def index():
+    return Response(PAGE_HTML, mimetype='text/html')
+
+
+PAGE_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Intel Captures</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f5f5f5;color:#222;}
+.header{padding:16px 24px;background:#fff;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #ddd;}
+.header h1{font-size:18px;font-weight:600;}
+.header .ct{font-size:13px;color:#888;}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px;padding:16px;}
+.card{background:#fff;border-radius:8px;overflow:hidden;cursor:pointer;border:1px solid #ddd;transition:box-shadow 0.15s;}
+.card:hover{box-shadow:0 4px 12px rgba(0,0,0,0.1);}
+.card img{width:100%;height:220px;object-fit:cover;background:#eee;}
+.card .info{padding:8px 12px;font-size:12px;color:#555;display:flex;justify-content:space-between;}
+.card .info .tag{color:#16a34a;font-weight:600;}
+.modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.85);z-index:100;justify-content:center;align-items:center;}
+.modal.open{display:flex;}
+.modal img{max-width:95vw;max-height:92vh;border-radius:4px;}
+.modal .x{position:absolute;top:12px;right:20px;font-size:28px;cursor:pointer;color:#fff;}
+.empty{text-align:center;padding:80px;color:#999;font-size:15px;}
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>Intel Captures</h1>
+  <div class="ct" id="count"></div>
+</div>
+<div class="grid" id="grid"></div>
+<div class="modal" id="modal" onclick="this.classList.remove('open')">
+  <span class="x">&times;</span>
+  <img id="modalImg"/>
+</div>
+<script>
+async function load(){
+  const r=await fetch('/api/recent?limit=50');
+  const d=await r.json();
+  const caps=d.captures||[];
+  document.getElementById('count').textContent=caps.length+' recent';
+  const g=document.getElementById('grid');
+  if(!caps.length){g.innerHTML='<div class="empty">No captures yet</div>';return;}
+  g.innerHTML=caps.map(c=>{
+    const t=c.timestamp_iso?c.timestamp_iso.split('T')[1]?.substring(0,8):'';
+    const tag=c.tag||'';
+    return '<div class="card" onclick="show(\''+('/data/'+c.color_file)+'\')">'
+      +'<img src="/data/'+c.color_file+'" loading="lazy"/>'
+      +'<div class="info"><span>'+(c.machine_id||'')+' '+t+'</span>'
+      +(tag?'<span class="tag">'+tag+'</span>':'')
+      +'</div></div>';
+  }).join('');
+}
+function show(src){document.getElementById('modalImg').src=src;document.getElementById('modal').classList.add('open');}
+document.addEventListener('keydown',e=>{if(e.key==='Escape')document.getElementById('modal').classList.remove('open');});
+load();
+setInterval(load,10000);
+</script>
+</body>
+</html>"""
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Intel upload server')
+    parser.add_argument('--port', type=int, default=9091)
+    parser.add_argument('--host', default='0.0.0.0')
+    parser.add_argument('--data-dir', default='./data')
+    args = parser.parse_args()
+
+    DATA_DIR = Path(args.data_dir)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    print(f'Intel server on http://{args.host}:{args.port}')
+    print(f'Data: {DATA_DIR.resolve()}')
+    app.run(host=args.host, port=args.port, debug=False, threaded=True)

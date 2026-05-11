@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""
+Operations summary database — lightweight SQLite store for stats and events.
+
+Stores only what the operator dashboard needs; full pick data (images,
+point clouds, detections, ROS logs) stays in the JSON file tree.
+"""
+
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS picks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    machine_id      TEXT NOT NULL,
+    date            TEXT NOT NULL,          -- yyyy-mm-dd (UTC)
+    start_iso       TEXT,
+    start_time      REAL,
+    end_time        REAL,
+    duration_sec    REAL,
+    outcome         TEXT NOT NULL,          -- 'success' or 'fail'
+    pick_index      INTEGER,
+    detections_count INTEGER DEFAULT 0,
+    last_state_num  INTEGER DEFAULT 0,      -- from state_log tail (distinguishes drop-at-bin vs transit)
+    created_at      REAL DEFAULT (strftime('%s', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_picks_date ON picks(date);
+CREATE INDEX IF NOT EXISTS idx_picks_machine_date ON picks(machine_id, date);
+
+CREATE TABLE IF NOT EXISTS events (
+    event_id        TEXT PRIMARY KEY,       -- "{date}/{machine}/{seq}"
+    machine_id      TEXT NOT NULL,
+    date            TEXT NOT NULL,
+    error_code      TEXT NOT NULL,          -- DROP, BIN_EMPTY, AUTOBAGGER
+    timestamp       TEXT,
+    pick_number     INTEGER,
+    status          TEXT DEFAULT 'pending', -- pending, resolved
+    action          TEXT,                   -- fixed, abort, null
+    resolved_at     TEXT,
+    resolution_sec  INTEGER,
+    created_at      REAL DEFAULT (strftime('%s', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_date ON events(date);
+CREATE INDEX IF NOT EXISTS idx_events_status ON events(status);
+"""
+
+
+class OpsDB:
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_schema()
+
+    def _init_schema(self):
+        with self._conn() as c:
+            c.executescript(_SCHEMA)
+
+    @contextmanager
+    def _conn(self):
+        """Thread-safe connection. SQLite is process-wide; serialize writes."""
+        with self._lock:
+            conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                yield conn
+                conn.commit()
+            finally:
+                conn.close()
+
+    # ---------------- picks ----------------
+    def insert_pick(self, machine_id, date, start_iso, start_time, end_time,
+                    duration_sec, outcome, pick_index, detections_count,
+                    last_state_num):
+        with self._conn() as c:
+            c.execute("""
+                INSERT INTO picks (machine_id, date, start_iso, start_time,
+                                   end_time, duration_sec, outcome, pick_index,
+                                   detections_count, last_state_num)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+            """, (machine_id, date, start_iso, start_time, end_time,
+                  duration_sec, outcome, pick_index, detections_count,
+                  last_state_num))
+
+    def pick_exists(self, machine_id, date, pick_index):
+        """Check if a pick with this (machine, date, pick_index) is already in DB."""
+        with self._conn() as c:
+            row = c.execute(
+                'SELECT 1 FROM picks WHERE machine_id=? AND date=? AND pick_index=? LIMIT 1',
+                (machine_id, date, pick_index)).fetchone()
+            return row is not None
+
+    # ---------------- events ----------------
+    def insert_event(self, event_id, machine_id, date, error_code, timestamp,
+                     pick_number):
+        with self._conn() as c:
+            c.execute("""
+                INSERT OR REPLACE INTO events (event_id, machine_id, date,
+                    error_code, timestamp, pick_number, status, action)
+                VALUES (?,?,?,?,?,?, 'pending', NULL)
+            """, (event_id, machine_id, date, error_code, timestamp, pick_number))
+
+    def resolve_event(self, event_id, action, resolved_at, resolution_sec):
+        with self._conn() as c:
+            c.execute("""
+                UPDATE events SET status='resolved', action=?,
+                       resolved_at=?, resolution_sec=?
+                WHERE event_id=?
+            """, (action, resolved_at, resolution_sec, event_id))
+
+    def event_exists(self, event_id):
+        with self._conn() as c:
+            row = c.execute('SELECT 1 FROM events WHERE event_id=? LIMIT 1',
+                           (event_id,)).fetchone()
+            return row is not None
+
+    # ---------------- metrics queries ----------------
+    def metrics_for_date(self, date, machine=''):
+        """Return aggregated metrics for a date (and optional machine)."""
+        with self._conn() as c:
+            params = [date]
+            where = 'WHERE date = ?'
+            if machine:
+                where += ' AND machine_id = ?'
+                params.append(machine)
+
+            # Pick totals
+            row = c.execute(f"""
+                SELECT COUNT(*) as total,
+                       SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) as successes,
+                       SUM(CASE WHEN outcome='fail' THEN 1 ELSE 0 END) as failures,
+                       AVG(duration_sec) as avg_cycle,
+                       MIN(start_time) as first_time,
+                       MAX(start_time) as last_time,
+                       SUM(detections_count) as total_det,
+                       SUM(CASE WHEN last_state_num=15 THEN 1 ELSE 0 END) as grip_bin,
+                       SUM(CASE WHEN last_state_num=21 THEN 1 ELSE 0 END) as grip_transit,
+                       SUM(CASE WHEN outcome='fail' AND detections_count=0 THEN 1 ELSE 0 END) as vision_fails
+                FROM picks {where}
+            """, params).fetchone()
+
+            total = row['total'] or 0
+            successes = row['successes'] or 0
+            failures = row['failures'] or 0
+            avg_cycle = round(row['avg_cycle'] or 0, 1)
+            first_time = row['first_time'] or 0
+            last_time = row['last_time'] or 0
+            uptime_sec = round(last_time - first_time) if (first_time and last_time) else 0
+            total_det = row['total_det'] or 0
+            grip_bin = row['grip_bin'] or 0
+            grip_transit = row['grip_transit'] or 0
+            vision_fails = row['vision_fails'] or 0
+
+            # Hourly breakdown
+            hours = c.execute(f"""
+                SELECT substr(start_iso, 12, 2) AS hr,
+                       SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) as s,
+                       SUM(CASE WHEN outcome='fail' THEN 1 ELSE 0 END) as f
+                FROM picks {where} AND start_iso IS NOT NULL
+                GROUP BY hr
+            """, params).fetchall()
+            hourly = {h['hr']: {'success': h['s'], 'fail': h['f']} for h in hours if h['hr']}
+
+            # Success streaks (walk rows ordered by id)
+            rows = c.execute(
+                f'SELECT outcome FROM picks {where} ORDER BY id',
+                params).fetchall()
+            streak = 0
+            max_streak = 0
+            for r in rows:
+                if r['outcome'] == 'success':
+                    streak += 1
+                    max_streak = max(max_streak, streak)
+                else:
+                    streak = 0
+
+            # Event counts
+            ewhere = 'WHERE date = ?'
+            eparams = [date]
+            if machine:
+                ewhere += ' AND machine_id = ?'
+                eparams.append(machine)
+            erow = c.execute(f"""
+                SELECT SUM(CASE WHEN error_code='DROP' THEN 1 ELSE 0 END) as drops,
+                       SUM(CASE WHEN error_code='BIN_EMPTY' THEN 1 ELSE 0 END) as vision,
+                       SUM(CASE WHEN error_code='AUTOBAGGER' THEN 1 ELSE 0 END) as bagger
+                FROM events {ewhere}
+            """, eparams).fetchone()
+            drop_events = erow['drops'] or 0
+            vision_events = erow['vision'] or 0
+            autobagger_events = erow['bagger'] or 0
+
+        def pct(n, d):
+            return round(n / d * 100, 1) if d > 0 else 0
+
+        return {
+            'date': date,
+            'total_picks': total,
+            'successes': successes,
+            'failures': failures,
+            'success_rate': pct(successes, total),
+            'avg_cycle_sec': avg_cycle,
+            'picks_per_hour': round(3600 / avg_cycle) if avg_cycle > 0 else 0,
+            'grip_failures': grip_bin,
+            'grip_failures_per_100': pct(grip_bin, total),
+            'grip_lost_transit': grip_transit,
+            'grip_lost_transit_per_100': pct(grip_transit, total),
+            'vision_failures': vision_fails,
+            'vision_failure_per_100': pct(vision_fails, total),
+            'total_detections': total_det,
+            'uptime_sec': uptime_sec,
+            'uptime_hours': round(uptime_sec / 3600, 1),
+            'hourly': hourly,
+            'max_success_streak': max_streak,
+            'current_streak': streak,
+            'drop_events': drop_events,
+            'drop_events_pct': pct(drop_events, total),
+            'vision_events': vision_events,
+            'vision_events_pct': pct(vision_events, total),
+            'autobagger_events': autobagger_events,
+            'autobagger_events_pct': pct(autobagger_events, total),
+        }
+
+    def events_for_date(self, date, machine=''):
+        """Return event list for stats page history table."""
+        with self._conn() as c:
+            params = [date]
+            where = 'WHERE date = ?'
+            if machine:
+                where += ' AND machine_id = ?'
+                params.append(machine)
+            rows = c.execute(f"""
+                SELECT event_id, machine_id, error_code, timestamp, pick_number,
+                       status, action, resolved_at, resolution_sec
+                FROM events {where}
+                ORDER BY created_at ASC
+            """, params).fetchall()
+            return [dict(r) for r in rows]

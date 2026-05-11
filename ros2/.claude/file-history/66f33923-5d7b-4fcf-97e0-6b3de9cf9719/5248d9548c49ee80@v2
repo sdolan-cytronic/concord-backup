@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+import rclpy
+from rclpy.node import Node
+from rclpy.executors import SingleThreadedExecutor
+from flask import Flask, request, jsonify, Response
+from cypick_msgs.srv import LineItem
+from std_msgs.msg import Bool
+import threading
+import requests
+
+app = Flask(__name__)
+_logger = rclpy.logging.get_logger('api_node')
+
+# --- Background ROS subscriber for system state ---
+_state = {'robot_ready': False, 'autobagger_connected': False, 'autobagger_mode_on': False}
+_api_config = {}  # populated in main() from ROS2 parameters
+
+# Operator screen proxy targets — overridden from ROS params in main()
+UPLOAD_URL = 'http://localhost:9091'
+DASHBOARD_URL = 'http://localhost:8080'
+
+class StateListener(Node):
+    def __init__(self):
+        super().__init__('api_state_listener')
+        self.create_subscription(Bool, '/robot_ready', self._on_robot_ready, 10)
+        self.create_subscription(Bool, '/autobagger_connected', self._on_autobagger, 10)
+
+    def _on_robot_ready(self, msg):
+        _state['robot_ready'] = msg.data
+
+    def _on_autobagger(self, msg):
+        _state['autobagger_connected'] = msg.data
+
+_state_node = None
+_state_executor = None
+
+def _spin_state_listener():
+    global _state_node, _state_executor
+    _state_node = StateListener()
+    _state_executor = SingleThreadedExecutor()
+    _state_executor.add_node(_state_node)
+    _state_executor.spin()
+
+
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Methods'] = 'POST, GET, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
+    return response
+
+
+@app.route('/api/line_item', methods=['OPTIONS'])
+def handle_options():
+    return '', 204
+
+
+
+@app.route('/api/line_item', methods=['POST'])
+def line_item():
+    try:
+        # Extract request data
+        data = request.get_json()
+        _logger.info('----------------------------------------------------------')
+        _logger.info(f"Received line item request via REST API from WMS: {data}")
+        
+        if not data:
+            return jsonify({'success': False, 'message': 'No JSON data received'}), 400
+
+        # --- Pre-flight checks ---
+        if not _state['robot_ready']:
+            _logger.warn("REJECTED: robot not ready")
+            return jsonify({'success': False, 'message': 'No robot connected'}), 503
+
+        zpl_data_base64_check = data.get('zpl_data_base64', '') or ''
+        pick_current_check = int(data.get('pick_current', 1))
+        pick_total_check = int(data.get('pick_total', 1))
+        if zpl_data_base64_check:
+            if not _state['autobagger_connected']:
+                _logger.warn("REJECTED: autobagger not connected, ZPL label not sent")
+                return jsonify({'success': False, 'message': 'Autobagger not connected, no ZPL label sent'}), 503
+            _state['autobagger_mode_on'] = True
+        elif pick_current_check != pick_total_check:
+            _state['autobagger_mode_on'] = False
+            _logger.info(f"No ZPL and pick {pick_current_check}/{pick_total_check}, autobagger_mode_on set to False")
+
+        # Required
+        sku = data.get('sku')
+        quantity = data.get('quantity')
+        
+        # Validate required fields
+        if sku is None:
+            return jsonify({'success': False, 'message': 'Missing required field: sku'}), 400
+        if quantity is None:
+            return jsonify({'success': False, 'message': 'Missing required field: quantity'}), 400
+
+        # Optional with defaults
+        pick_current = data.get('pick_current', 1)
+        pick_total = data.get('pick_total', 1)
+
+        # Dimensions mapping:
+        # - API provides width, length, height (in dimensional_units)
+        # - Our LineItem expects width + depth (use length -> depth)
+        expected_width = float(data.get('width', 0.0) or 0.0)
+        expected_length = float(data.get('length', 0.0) or 0.0)
+
+        # Units & tolerance (optional)
+        units = (data.get('dimensional_units') or data.get('units') or '').strip().lower()
+        if units not in {'mm', 'in', 'm'}:
+            # Treat invalid/empty as "none": downstream will disable the size gate
+            units = None
+
+        tolerance_pct = data.get('tolerance_pct', None)
+        if tolerance_pct is not None:
+            try:
+                tolerance_pct = float(tolerance_pct)
+                if tolerance_pct <= 0.0:
+                    tolerance_pct = None
+            except (TypeError, ValueError):
+                tolerance_pct = None
+
+        # Other ancillary fields (ignored by the ROS service but accepted by API)
+        zpl_data_base64 = data.get('zpl_data_base64', '') or ''
+        # weight & weight_units are accepted in JSON but not used here
+        # height is currently unused by LineItem
+
+        # Call the line item service
+        result = call_line_item_service(
+            sku=sku,
+            quantity=quantity,
+            pick_current=pick_current,
+            pick_total=pick_total,
+            expected_width=expected_width,
+            expected_length=expected_length,
+            zpl_data_base64=zpl_data_base64,
+            units=units,
+            tolerance_pct=tolerance_pct,
+            autobagger_mode=_state['autobagger_mode_on'],
+        )
+
+        if result:
+            if int(pick_current) == int(pick_total):
+                _state['autobagger_mode_on'] = False
+                _logger.info(f"End of order (pick {pick_current}/{pick_total}), autobagger_mode_on reset to False")
+            return jsonify({
+                'success': result.success,
+                'message': result.message
+            })
+        else:
+            return jsonify({
+                'success': False,
+                'message': 'Service call failed or timed out'
+            }), 500
+
+    except (ValueError, TypeError) as e:
+        _logger.error(f"Validation error: {e}")
+        return jsonify({'success': False, 'message': f'Invalid data type: {str(e)}'}), 400
+    except Exception as e:
+        _logger.error(f"Error processing request: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    from cypick.version import BUILD_STRING
+    return jsonify({'status': 'healthy', 'service': 'api_bridge', 'build_string': BUILD_STRING})
+
+
+# -----------------------------------------------------------------
+# Operator screen — served from api_node, proxies to upload/dashboard
+# -----------------------------------------------------------------
+
+@app.route('/')
+@app.route('/operator')
+def operator_page():
+    return Response(OPERATOR_HTML, mimetype='text/html')
+
+
+@app.route('/api/events/pending', methods=['GET'])
+def proxy_events_pending():
+    try:
+        r = requests.get(f'{UPLOAD_URL}/api/events/pending',
+                         params=request.args,
+                         timeout=_api_config.get('http_upstream_timeout_sec', 5.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 502
+
+
+@app.route('/api/events/recent', methods=['GET'])
+def proxy_events_recent():
+    try:
+        r = requests.get(f'{UPLOAD_URL}/api/events/recent',
+                         params=request.args,
+                         timeout=_api_config.get('http_upstream_timeout_sec', 5.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 502
+
+
+@app.route('/api/events/<event_id>/resolve', methods=['POST'])
+def proxy_events_resolve(event_id):
+    try:
+        r = requests.post(f'{UPLOAD_URL}/api/events/{event_id}/resolve',
+                          json=request.get_json(),
+                          timeout=_api_config.get('http_form_resolve_timeout_sec', 10.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 502
+
+
+@app.route('/api/picks/metrics', methods=['GET'])
+def proxy_picks_metrics():
+    try:
+        r = requests.get(f'{UPLOAD_URL}/api/picks/metrics',
+                         params=request.args,
+                         timeout=_api_config.get('http_upstream_timeout_sec', 5.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 502
+
+
+@app.route('/api/picker/reset', methods=['POST'])
+def proxy_picker_reset():
+    try:
+        r = requests.post(f'{DASHBOARD_URL}/api/ros/service/trigger',
+                          json={'service': '/picker/reset'},
+                          timeout=_api_config.get('http_picker_reset_timeout_sec', 30.0))
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify(success=False, message=str(e)), 502
+
+
+
+
+# call ROS2 /line_item service
+def call_line_item_service(
+    sku,
+    quantity,
+    pick_current,
+    pick_total,
+    expected_width,
+    expected_length,
+    zpl_data_base64,
+    units=None,
+    tolerance_pct=None,
+    autobagger_mode=False,
+):
+    """Call the ROS2 /pick service - creates a temporary node for each call."""
+    node = None
+    try:
+        # Create temporary node and client
+        node = rclpy.create_node('temp_pick_client')
+        client = node.create_client(LineItem, '/pick')
+        
+        # Wait for service to be available
+        # Service timeouts from module-level config (set in main())
+        _svc_wait = _api_config.get('service_wait_timeout', 2.0)
+        _svc_call = _api_config.get('service_call_timeout', 160.0)
+
+        if not client.wait_for_service(timeout_sec=_svc_wait):
+            _logger.error("ROS2 /pick service not available")
+            return None
+        
+        # Create and populate service request
+        req = LineItem.Request()
+        req.sku = str(sku)
+        req.quantity = int(quantity)
+        req.pick_current = int(pick_current)
+        req.pick_total = int(pick_total)
+        req.expected_width = float(expected_width)
+        req.expected_length = float(expected_length)
+        req.zpl_data_base64 = str(zpl_data_base64)
+        req.autobagger_mode = bool(autobagger_mode)
+
+        # Optional fields (only set if they exist on the request type)
+        # Units: "mm" | "in" | "m"
+        if hasattr(req, 'units') and units is not None:
+            req.units = str(units).strip().lower()
+        if hasattr(req, 'tolerance_pct') and (tolerance_pct is not None):
+            req.tolerance_pct = float(tolerance_pct)
+
+        _logger.info(
+            "Calling ROS2 /pick: "
+            f"SKU={req.sku}, Qty={req.quantity}, Pick {req.pick_current}/{req.pick_total}, "
+            f"Expected Width={req.expected_width}, Expected Length={req.expected_length}, "
+            f"Units={getattr(req, 'units', '(n/a)')}, Tol%={getattr(req, 'tolerance_pct', '(n/a)')}"
+        )
+        # Call service and wait for result
+        future = client.call_async(req)
+        rclpy.spin_until_future_complete(node, future, timeout_sec=_svc_call)
+        
+        if future.done():
+            result = future.result()
+            _logger.info(f"Service response: success={result.success}, message={result.message}")
+            return result
+        else:
+            _logger.error("Service call timed out")
+            return None
+            
+    except Exception as e:
+        _logger.error(f"Exception during service call: {e}")
+        return None
+    finally:
+        # Always clean up the node
+        if node is not None:
+            node.destroy_node()
+
+
+
+
+OPERATOR_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>CyPick Operator</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f0f0;color:#222;min-height:100vh;}
+.status-bar{padding:12px 16px;text-align:center;font-size:14px;font-weight:600;color:#fff;}
+.status-bar.ok{background:#16a34a;}
+.status-bar.error{background:#dc2626;animation:pulse-bg 1.5s infinite;}
+.status-bar.idle{background:#666;}
+@keyframes pulse-bg{0%,100%{background:#dc2626;}50%{background:#991b1b;}}
+
+.main{padding:16px;max-width:600px;margin:0 auto;}
+
+.running-card{background:#fff;border-radius:12px;padding:24px;text-align:center;margin-bottom:16px;border:1px solid #ddd;}
+.running-card .big{font-size:48px;font-weight:700;color:#16a34a;}
+.running-card .label{font-size:14px;color:#666;margin-top:4px;}
+.stats-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:16px;}
+.stat{background:#fff;border-radius:10px;padding:14px;text-align:center;border:1px solid #ddd;}
+.stat .val{font-size:24px;font-weight:700;}
+.stat .lbl{font-size:11px;color:#666;text-transform:uppercase;margin-top:2px;}
+
+.stat-block{background:#fff;border-radius:12px;padding:16px 20px;margin-bottom:10px;border-left:6px solid #ddd;display:flex;align-items:center;justify-content:space-between;gap:12px;}
+.stat-block.success{border-left-color:#16a34a;}
+.stat-block.ok{border-left-color:#16a34a;}
+.stat-block.warn{border-left-color:#ea580c;}
+.stat-block.bad{border-left-color:#dc2626;}
+.stat-block .block-val{font-size:36px;font-weight:700;line-height:1;min-width:60px;text-align:right;}
+.stat-block.success .block-val{color:#16a34a;}
+.stat-block.ok .block-val{color:#222;}
+.stat-block.warn .block-val{color:#ea580c;}
+.stat-block.bad .block-val{color:#dc2626;}
+.stat-block .block-label{flex:1;font-size:16px;font-weight:600;color:#444;}
+.stat-block .block-pct{font-size:18px;font-weight:600;color:#666;min-width:60px;text-align:right;}
+
+.error-card{background:#dc2626;color:#fff;border-radius:16px;padding:28px 20px;text-align:center;margin-bottom:20px;}
+.error-card h1{font-size:28px;margin-bottom:8px;}
+.error-card .detail{font-size:16px;opacity:0.9;margin-bottom:6px;}
+.error-card .timer{font-size:36px;font-weight:700;margin:16px 0;}
+.error-actions{display:flex;flex-direction:column;gap:12px;margin-top:20px;}
+.error-actions button{padding:18px;border:none;border-radius:12px;font-size:18px;font-weight:700;cursor:pointer;-webkit-tap-highlight-color:transparent;}
+.btn-fixed{background:#fff;color:#16a34a;}
+.btn-fixed:active{background:#dcfce7;}
+.btn-abort{background:rgba(0,0,0,0.25);color:#fff;border:2px solid rgba(255,255,255,0.5) !important;}
+.btn-abort:active{background:rgba(0,0,0,0.4);}
+
+.history{margin-top:16px;}
+.history h3{font-size:13px;color:#666;text-transform:uppercase;margin-bottom:8px;}
+.history-item{background:#fff;border-radius:8px;padding:10px 14px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;border:1px solid #ddd;font-size:13px;}
+.history-item .err-name{font-weight:600;}
+.history-item .resolution{font-size:12px;}
+.history-item .resolution.fixed{color:#16a34a;}
+.history-item .resolution.abort{color:#dc2626;}
+.empty{text-align:center;color:#999;padding:40px;font-size:14px;}
+.reset-btn{display:block;width:100%;padding:14px;background:#fff;border:2px solid #ddd;border-radius:10px;font-size:15px;font-weight:600;color:#666;cursor:pointer;margin-top:16px;-webkit-tap-highlight-color:transparent;}
+.reset-btn:active{background:#fee2e2;border-color:#dc2626;color:#dc2626;}
+.reset-msg{text-align:center;font-size:13px;color:#999;margin-top:6px;}
+</style>
+</head>
+<body>
+<div class="status-bar idle" id="statusBar">Connecting...</div>
+<div class="main">
+  <div id="content"><div class="empty">Loading...</div></div>
+  <div class="history" id="history"></div>
+  <button class="reset-btn" onclick="resetRobot()">Reset Robot to Home</button>
+  <div class="reset-msg" id="resetMsg"></div>
+</div>
+
+<script>
+const ERROR_NAMES = {'DROP':'Dropped Item','BIN_EMPTY':'Empty Bin','AUTOBAGGER':'Bagger Jam'};
+let _errorStart = {};
+
+async function poll() {
+  try {
+    const er = await fetch('/api/events/pending');
+    const ed = await er.json();
+
+    if (ed.success && ed.events && ed.events.length > 0) {
+      const e = ed.events[0];
+      if (!_errorStart[e.event_id]) _errorStart[e.event_id] = Date.now();
+      const elapsed = Math.round((Date.now() - _errorStart[e.event_id]) / 1000);
+      const mins = Math.floor(elapsed / 60);
+      const secs = elapsed % 60;
+      const timerStr = (mins > 0 ? mins + 'm ' : '') + secs + 's';
+      const name = ERROR_NAMES[e.error_code] || e.error_code;
+
+      document.getElementById('statusBar').className = 'status-bar error';
+      document.getElementById('statusBar').textContent = 'ERROR - Action Required';
+
+      document.getElementById('content').innerHTML =
+        '<div class="error-card">' +
+        '<h1>' + name + '</h1>' +
+        '<div class="detail">Pick #' + e.pick_number + ' &mdash; ' + (e.machine_id||'') + '</div>' +
+        '<div class="timer">' + timerStr + '</div>' +
+        '<div class="error-actions">' +
+        '<button class="btn-fixed" onclick="resolve(\'' + e.event_id + '\',\'fixed\')">Fixed - Resume Picking</button>' +
+        '<button class="btn-abort" onclick="resolve(\'' + e.event_id + '\',\'abort\')">Abort - Stop &amp; Release Bin</button>' +
+        '</div></div>';
+      return;
+    }
+
+    const date = new Date().toISOString().split('T')[0];
+    const mr = await fetch('/api/picks/metrics?date=' + date);
+    const md = await mr.json();
+    const m = md.success ? md.metrics : {};
+
+    document.getElementById('statusBar').className = 'status-bar ok';
+    document.getElementById('statusBar').textContent = 'Running';
+
+    if (!m.total_picks) {
+      document.getElementById('content').innerHTML =
+        '<div class="running-card"><div class="big">0</div><div class="label">picks today</div></div>' +
+        '<div class="empty">Waiting for picks...</div>';
+    } else {
+      const dropPct = m.drop_events_pct || 0;
+      const visionPct = m.vision_events_pct || 0;
+      const bagPct = m.autobagger_events_pct || 0;
+      const successPct = m.success_rate || 0;
+      document.getElementById('content').innerHTML =
+        '<div class="running-card"><div class="big">' + m.total_picks + '</div><div class="label">picks today</div></div>' +
+
+        '<div class="stat-block success"><div class="block-val">' + m.successes + '</div>' +
+        '<div class="block-label">Successful</div><div class="block-pct">' + successPct + '%</div></div>' +
+
+        '<div class="stat-block ' + (dropPct > 5 ? 'bad' : dropPct > 2 ? 'warn' : 'ok') + '">' +
+        '<div class="block-val">' + (m.drop_events || 0) + '</div>' +
+        '<div class="block-label">Dropped</div><div class="block-pct">' + dropPct + '%</div></div>' +
+
+        '<div class="stat-block ' + (visionPct > 10 ? 'bad' : visionPct > 4 ? 'warn' : 'ok') + '">' +
+        '<div class="block-val">' + (m.vision_events || 0) + '</div>' +
+        '<div class="block-label">Vision Failures</div><div class="block-pct">' + visionPct + '%</div></div>' +
+
+        '<div class="stat-block ' + (bagPct > 5 ? 'bad' : bagPct > 2 ? 'warn' : 'ok') + '">' +
+        '<div class="block-val">' + (m.autobagger_events || 0) + '</div>' +
+        '<div class="block-label">Bagger Failures</div><div class="block-pct">' + bagPct + '%</div></div>' +
+
+        '<div class="stats-row">' +
+        '<div class="stat"><div class="val">' + m.picks_per_hour + '</div><div class="lbl">Per Hour</div></div>' +
+        '<div class="stat"><div class="val">' + m.avg_cycle_sec + 's</div><div class="lbl">Avg Cycle</div></div>' +
+        '<div class="stat"><div class="val">' + m.max_success_streak + '</div><div class="lbl">Best Streak</div></div>' +
+        '</div>';
+    }
+
+    const hr = await fetch('/api/events/recent?date=' + date);
+    const hd = await hr.json();
+    const hist = document.getElementById('history');
+    if (hd.success && hd.events && hd.events.length > 0) {
+      let hhtml = '<h3>Recent Errors</h3>';
+      hd.events.slice().reverse().slice(0, 10).forEach(ev => {
+        const t = ev.timestamp ? ev.timestamp.split('T')[1]?.replace('Z','')?.substring(0,5) : '';
+        const name = ERROR_NAMES[ev.error_code] || ev.error_code;
+        const act = ev.action === 'fixed' ? '<span class="resolution fixed">Fixed</span>'
+                  : ev.action === 'abort' ? '<span class="resolution abort">Abort</span>'
+                  : '<span class="resolution">Pending</span>';
+        const dur = ev.resolution_sec ? ev.resolution_sec + 's' : '';
+        hhtml += '<div class="history-item"><span><span class="err-name">' + name + '</span> #' + ev.pick_number + ' &mdash; ' + t + '</span><span>' + act + ' ' + dur + '</span></div>';
+      });
+      hist.innerHTML = hhtml;
+    } else {
+      hist.innerHTML = '';
+    }
+
+  } catch(e) {
+    document.getElementById('statusBar').className = 'status-bar idle';
+    document.getElementById('statusBar').textContent = 'Disconnected';
+  }
+}
+
+async function resolve(eventId, action) {
+  try {
+    await fetch('/api/events/' + eventId + '/resolve', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: action})
+    });
+    delete _errorStart[eventId];
+    poll();
+  } catch(e) {
+    alert('Failed: ' + e.message);
+  }
+}
+
+async function resetRobot() {
+  const msg = document.getElementById('resetMsg');
+  msg.textContent = 'Resetting...';
+  try {
+    const r = await fetch('/api/picker/reset', {method: 'POST'});
+    const d = await r.json();
+    msg.textContent = d.success ? 'Reset complete' : ('Reset failed: ' + (d.message || d.error));
+    setTimeout(() => { msg.textContent = ''; }, 3000);
+    poll();
+  } catch(e) {
+    msg.textContent = 'Reset failed: ' + e.message;
+  }
+}
+
+poll();
+setInterval(poll, 2000);
+</script>
+</body>
+</html>"""
+
+
+def main(args=None):
+    """Entry point for ROS2 run command"""
+    global _api_config
+    from cypick.singleton import acquire_lock
+    acquire_lock('api_node')
+    # Initialize ROS2
+    rclpy.init(args=args)
+
+    # Load config via a temporary ROS2 node so launch param files work
+    _cfg_node = rclpy.create_node('api_node_config')
+    def _p(name, default):
+        _cfg_node.declare_parameter(name, default)
+        return _cfg_node.get_parameter(name).value
+
+    flask_host = _p('api_node.flask_host', '0.0.0.0')
+    flask_port = _p('api_node.flask_port', 5000)
+    _api_config = {
+        'service_wait_timeout': _p('api_node.service_wait_timeout', 2.0),
+        'service_call_timeout': _p('api_node.service_call_timeout', 160.0),
+        'http_upstream_timeout_sec': float(
+            _p('api_node.http_upstream_timeout_sec', 5.0)),
+        'http_form_resolve_timeout_sec': float(
+            _p('api_node.http_form_resolve_timeout_sec', 10.0)),
+        'http_picker_reset_timeout_sec': float(
+            _p('api_node.http_picker_reset_timeout_sec', 30.0)),
+    }
+    global UPLOAD_URL, DASHBOARD_URL
+    UPLOAD_URL = _p('api_node.upload_url', UPLOAD_URL)
+    DASHBOARD_URL = _p('api_node.dashboard_url', DASHBOARD_URL)
+    _cfg_node.destroy_node()
+
+    # Start background state listener
+    t = threading.Thread(target=_spin_state_listener, daemon=True)
+    t.start()
+
+    from cypick.version import log_version_banner_plain
+    log_version_banner_plain(_logger.info)
+    _logger.info(f"Starting Flask server on {flask_host}:{flask_port}")
+    _logger.info("Waiting for ROS2 /pick service to become available...")
+
+    try:
+        app.run(host=flask_host, port=flask_port)
+    except KeyboardInterrupt:
+        _logger.info("Shutting down...")
+    finally:
+        if _state_executor is not None:
+            _state_executor.shutdown()
+        if _state_node is not None:
+            _state_node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

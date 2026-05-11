@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Wrapper to launch the dashboard server with the correct ROS env regardless
+# of whether it's started from an interactive shell, a systemd unit, or
+# anything else. Without this, non-interactive launches inherit the default
+# ROS_DOMAIN_ID=0 and end up on a different bus from the rest of the system.
+set -e
+export ROS_DOMAIN_ID=1
+export ROS_LOCALHOST_ONLY=1
+source /opt/ros/humble/setup.bash
+source /home/ros2/autobag/install/setup.bash
+cd /home/ros2/autobag/web
+exec python3 -u server.py "$@"

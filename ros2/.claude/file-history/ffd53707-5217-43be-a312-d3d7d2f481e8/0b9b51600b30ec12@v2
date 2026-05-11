@@ -1,0 +1,14 @@
+[Unit]
+Description=Intel capture upload server
+After=network.target
+
+[Service]
+Type=simple
+User=ros2
+WorkingDirectory=/home/ros2/intel-server
+ExecStart=/usr/bin/python3 server.py --port 9091 --data-dir ./data
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

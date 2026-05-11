@@ -1,0 +1,11 @@
+---
+name: Transform calibration ignores rotation
+description: In the autobag camera transform / ArUco calibration workflow, only translation (X/Y/Z) matters — ignore rotation when validating
+type: feedback
+---
+
+For autobag camera transform calibration (base_link → camera_link, ArUco workflow in web/dashboard.html), only the translation components (X, Y, Z) are relevant. Do not worry about or validate yaw/pitch/roll/quaternion correctness.
+
+**Why:** User explicitly stated "we don't care about rotation" during a transform calibration debugging session.
+
+**How to apply:** When checking if a computed/saved transform is correct, compare only X/Y/Z against physical measurements or TCP pose expectations. Don't raise concerns about rotation values, don't suggest rotation-related sanity checks, and don't include rotation in diagnostics unless the user asks.

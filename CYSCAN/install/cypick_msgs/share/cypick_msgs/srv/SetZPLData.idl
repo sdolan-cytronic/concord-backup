@@ -1,0 +1,21 @@
+// generated from rosidl_adapter/resource/srv.idl.em
+// with input from cypick_msgs/srv/SetZPLData.srv
+// generated code does not contain a copyright notice
+
+
+module cypick_msgs {
+  module srv {
+    @verbatim (language="comment", text=
+      "Request")
+    struct SetZPLData_Request {
+      string zpl_data;
+    };
+    @verbatim (language="comment", text=
+      "Response")
+    struct SetZPLData_Response {
+      boolean success;
+
+      string message;
+    };
+  };
+};

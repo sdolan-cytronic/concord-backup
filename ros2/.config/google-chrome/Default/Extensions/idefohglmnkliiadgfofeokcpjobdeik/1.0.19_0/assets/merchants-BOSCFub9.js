@@ -1,0 +1,1 @@
+var e={REDDIT:{id:3572,name:`Reddit`},OPENAI:{id:12773,name:`OpenAI`},LINKEDIN_ADS:{id:726657,name:`LinkedIn Ads`},AMAZON:{id:21,name:`Amazon`},UBER:{id:28,name:`Uber`},UBER_EATS:{id:51,name:`Uber Eats`},DOORDASH:{id:453,name:`DoorDash`}};function t(t){return Object.values(e).find(e=>e.id===t)?.name??`Merchant ${t}`}export{t as n,e as t};

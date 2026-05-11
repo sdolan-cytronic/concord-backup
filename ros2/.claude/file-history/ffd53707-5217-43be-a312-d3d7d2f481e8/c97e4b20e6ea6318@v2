@@ -1,0 +1,58 @@
+# intel-server
+
+Minimal upload server for Intel capture data. Receives color + depth PNG pairs via HTTP POST, saves to disk with JSON metadata. Includes a web gallery to view recent captures.
+
+## Run
+
+```bash
+python3 server.py --port 9091 --data-dir ./data
+```
+
+## Install as system service (auto-start on boot)
+
+```bash
+sudo cp intel-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable intel-server
+sudo systemctl start intel-server
+```
+
+## API
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/` | Image gallery page |
+| POST | `/api/upload` | Upload color+depth PNGs + metadata (multipart/form-data) |
+| GET | `/api/recent?limit=20` | JSON list of recent captures |
+| GET | `/data/<path>` | Serve saved image files |
+| GET | `/health` | Health check |
+
+### Upload format
+
+POST multipart with fields:
+- `color` — color PNG file
+- `depth` — depth PNG file (optional)
+- `metadata` — JSON string: `{"machine_id": "...", "timestamp": ..., "timestamp_iso": "...", "machine_ip": "...", "intrinsics": {...}, "tag": "..."}`
+
+## Data layout
+
+```
+data/
+  2026-04-17/
+    cypickconcord2/
+      0001_color.png
+      0001_depth.png
+      0001_meta.json
+      0002_startup_color.png
+      0002_startup_depth.png
+      0002_startup_meta.json
+```
+
+## Requirements
+
+- Python 3.10+
+- Flask (`apt install python3-flask` or `pip install flask`)
+
+## Deployed on
+
+- `inference-01-addison` (10.64.17.233:9091)

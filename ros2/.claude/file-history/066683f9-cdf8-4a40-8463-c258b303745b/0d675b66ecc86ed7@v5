@@ -1,0 +1,230 @@
+# CyPick Autobag — ROS 2 Node Architecture
+
+Canonical node, topic, and service map for the autobag pick-and-place stack.
+Reconstructed from source at HEAD (2026-04-19) from the launch file
+`src/cypick/launch/cypick.launch.py` plus every `create_publisher` /
+`create_subscription` / `create_service` / `create_client` call in the tree.
+
+> Supersedes the "Architecture" section of `PROJECT_DESCRIPTION.md`, which
+> still refers to a `line_item` node (renamed to `picker`) and a
+> `light_button_plc_controller` node (no longer present).
+
+## 1. Nodes
+
+### Runtime nodes launched by `cypick.launch.py`
+
+| # | Node name | Executable | Package | Role |
+|---|-----------|-----------|---------|------|
+| 1 | `system_monitor` | `system_monitor` | cypick (py) | RTDE @ 10 Hz — robot/tool state, grip quality, TFs |
+| 2 | `robot_server_node` | `robot_server_node` | cypick_robot_server (C++) | URScript socket (30002), motion + suction services, UR Dashboard Server (29999) lifecycle + E-stop recovery, `/robot/mode`+`/robot/safety_status`+`/robot/program_state` |
+| 3 | `detection_server` | `detection_server` | cypick (py) | RealSense images → local Roboflow Inference Server (alienware) → `DetectedObjects` |
+| 4 | `best_pick_server` | `best_pick_server` | cypick (py) | Size/tolerance gate + workspace filter + pick ranking |
+| 5 | `picker_node` | `picker` | cypick (py) | `/pick` line-item state machine (orchestrator) |
+| 6 | `resource_monitor` | `resource_monitor` | resource_monitor (C++) | Diagnostics publisher (RSS/CPU) |
+| 7 | `api_node` | `api_node` | cypick (py) | Flask HTTP gateway on :5000 → `/pick`, serves `/operator`, exposes `/api/operator/status` + `/api/robot/lifecycle/<action>` |
+| 8 | `pick_recorder` | `pick_recorder` | cypick (py) | Subscribes widely, writes pick-cycle bundles |
+| 9 | `static_transform_publisher` | (tf2_ros) | tf2_ros | Static TF `base_link → camera_link` |
+| 10 | `realsense2_camera` | launch include | realsense2_camera | `/camera/camera/**` image + info topics |
+
+### Auxiliary / on-demand nodes (not in the default launch)
+
+| Node | Executable | Package | Why |
+|------|-----------|---------|-----|
+| `bin_present_node` | `bin_present_node` | opta_bridge (C++) | Reads `/dev/arduino_opta` serial, publishes `/bin_present`, subscribes `andon/state` + `andon/buzzer`. Started outside the cypick launch. |
+| `camera_extrinsics_calibrator` | `camera_extrinsics_calibrator` | cypick (py) | Runs periodically to solve `base_link → camera_link` from ArUco samples. |
+
+### Orphaned / dead entries
+
+- `cypick.robot_server` (Python, `src/cypick/cypick/robot_server.py`) — a
+  reference implementation. **Not** launched; the C++ version at
+  `cypick_robot_server` is the production path. Keep the two in sync until
+  one is retired.
+- `ur_rtde_bridge.py` — entry point was removed from `cypick.launch.py`
+  (comment at line 92) but the file still exists.
+- setup.py lists `test_pick` and `tag_overlay_node` entry points but the
+  corresponding Python modules do not exist.
+- Serial/bin-present handling lives in the `opta_bridge` C++ package
+  (not cypick); do not confuse with any stale references to a Python
+  `cypick.bin_present_node` in older docs.
+- `image_capture_node` (removed 2026-04-19) — formerly wrote RGB+depth
+  pairs to the upload server on bin-present. No longer needed; the
+  `/api/upload` endpoint on the training-upload server is now unused by
+  autobag.
+
+## 2. High-level flow
+
+```mermaid
+flowchart LR
+  WMS[WMS] -- HTTP POST<br/>/api/line_item --> API[api_node<br/>Flask :5000]
+  OPER[Operator browser] -- HTTP --> API
+
+  API -- /pick<br/>LineItem srv --> PICK[picker<br/>state machine]
+  PICK -- /get_best_pick<br/>BestPick srv --> BPS[best_pick_server]
+  BPS -- /get_detections<br/>DetectedObjects srv --> DET[detection_server]
+
+  PICK -- /robot_arm_move_*<br/>MoveRobot / Trigger --> RS[robot_server]
+  RS -- TCP 30002<br/>URScript --> UR[(UR10e)]
+  SM[system_monitor] -- RTDE --> UR
+
+  CAM[(RealSense D435)] --> RSCAM[realsense2_camera]
+  RSCAM -- /camera/* --> DET
+
+  OPTA[(Arduino Opta)] -- serial --> BIN[bin_present_node]
+
+  classDef ext fill:#fffde7,stroke:#c89b00,color:#444
+  classDef hw  fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
+  class WMS,OPER ext
+  class UR,CAM,OPTA hw
+```
+
+## 3. Topic graph (publisher → subscriber)
+
+```mermaid
+flowchart LR
+  SM[system_monitor]
+  RS[robot_server]
+  PICK[picker]
+  DET[detection_server]
+  BPS[best_pick_server]
+  BIN[bin_present_node]
+  REC[pick_recorder]
+  API[api_node]
+  CAL[camera_extrinsics_calibrator]
+  RMC[resource_monitor C++]
+  RSCAM[realsense2_camera]
+  TF[static_transform_publisher]
+
+  %% system_monitor outputs
+  SM -- /robot_ready Bool --> API
+  SM -- /robot_ready --> PICK
+  SM -- /robot_ready --> RS
+  SM -- /robot_moving Bool --> RS
+  SM -- /robot_moving --> REC
+  SM -- /vacuum_on Bool --> REC
+  SM -- /tote_present Bool --> REC
+  SM -- /autobagger_connected Bool --> API
+  SM -- /suction_grasp_quality<br/>GripQuality --> PICK
+  SM -- /suction_grasp_quality --> REC
+  SM -- /robot_in_or_over_bin --> REC
+  SM -- /system_monitor_connected --> REC
+  SM -- /robot_tcp_pose PoseStamped --> REC
+  SM -- /joint_states JointState --> CAL
+  SM -- "TF base_link->tool0" --> CAL
+
+  %% robot_server
+  RS -- /robot_ok_for_command Bool --> PICK
+
+  %% picker
+  PICK -- /picker/state String<br/>/picker/state_num Int32<br/>/line_item_state_machine_* (legacy) --> DASH[web/server.py dashboard]
+  PICK -- ~/status --> DASH
+
+  %% detection & best-pick observations (dashboard + recorder)
+  DET -- ~/observation<br/>DetectionObservation --> REC
+  DET -- ~/observation --> DASH
+  BPS -- ~/observation<br/>BestPickObservation --> REC
+  BPS -- ~/observation --> DASH
+
+  %% bin present
+  BIN -- /bin_present Bool --> PICK
+  BIN -- /bin_present --> REC
+
+  %% camera stream
+  RSCAM -- /camera/camera/color/image_raw --> DET
+  RSCAM -- /camera/camera/aligned_depth_to_color/image_raw --> DET
+  RSCAM -- /camera/camera/color/camera_info --> DET
+  RSCAM -- color/depth/info --> CAL
+
+  %% static TF
+  TF -- "static TF base_link->camera_link" --> DET
+  TF -- "static TF base_link->camera_link" --> CAL
+
+  %% resource monitor
+  RMC -- /diagnostics DiagnosticArray --> DASH
+  RMC -- ~/snapshot String --> DASH
+
+  %% recorder status
+  REC -- ~/status --> DASH
+```
+
+## 4. Service graph (client → server)
+
+```mermaid
+flowchart LR
+  API[api_node]
+  PICK[picker]
+  BPS[best_pick_server]
+  DET[detection_server]
+  RS[robot_server]
+  CAL[camera_extrinsics_calibrator]
+  DASH[Dashboard / external]
+
+  API -- "/pick (LineItem)" --> PICK
+  DASH -- "/picker/reset (Trigger)" --> PICK
+  DASH -- "/picker/status (Trigger)" --> PICK
+
+  PICK -- "/get_best_pick (BestPick)" --> BPS
+  BPS -- "/get_detections (DetectedObjects)" --> DET
+  DASH -- "/get_detections (DetectedObjects)" --> DET
+
+  PICK -- "/robot_arm_move_from_home_to_bin_pick (MoveRobot)" --> RS
+  PICK -- "/robot_arm_move_from_bin_thru_home_to_tote (MoveRobot)" --> RS
+  PICK -- "/robot_arm_move_from_tote_thru_home_to_pick_from_bin (MoveRobot)" --> RS
+  PICK -- "/robot_arm_move_from_home_to_tote (MoveRobot)" --> RS
+  PICK -- "/robot_jog_relative (MoveRobot)" --> RS
+  PICK -- "/robot_arm_drop_item (Trigger)" --> RS
+  PICK -- "/robot_arm_drop_item_into_autobagger (Trigger)" --> RS
+  PICK -- "/robot_arm_move_from_bin_to_home_position (Trigger)" --> RS
+  PICK -- "/robot_arm_move_from_tote_to_home_position (Trigger)" --> RS
+  PICK -- "/robot_arm_cycle_autobagger (Trigger)" --> RS
+  PICK -- "/suction_on /suction_off (Trigger)" --> RS
+
+  DASH -- "/move_robot (MoveRobot) — legacy" --> RS
+  DASH -- "/robot_move_pose_absolute (MoveRobot)" --> RS
+
+  CAL -- "/robot_move_pose_absolute" --> RS
+```
+
+## 5. Ports and external endpoints
+
+| Endpoint | Node | Direction |
+|---|---|---|
+| TCP 30002 (robot) | `robot_server` | out → UR10e URScript |
+| RTDE 30004 (robot) | `system_monitor` | bi-dir ← UR10e |
+| HTTP :5000 | `api_node` | in (WMS, operator browser) |
+| HTTP :8080 | `web/server.py` (dashboard, not a ROS node) | in (browser) |
+| HTTP :9091 | upload / events service (external) | out from `picker` |
+| HTTP :9100 | Zebra label printer | out from `robot_server` (via picker flow) |
+| Serial `/dev/arduino_opta` | `bin_present_node` | in |
+| `http://alienware.local:9001` (Roboflow Inference Server) | `detection_server` | out (required — no cloud fallback) |
+
+## 6. Message / service schemas (from `cypick_msgs/`)
+
+| Type | Kind | Used by |
+|------|------|---------|
+| `Detection.msg` | msg | `DetectedObjects.srv` response, `DetectionObservation.msg` |
+| `DetectionObservation.msg` | msg | `detection_server ~/observation`, `pick_recorder` |
+| `BestPickObservation.msg` | msg | `best_pick_server ~/observation`, `pick_recorder` |
+| `GripQuality.msg` | msg | `/suction_grasp_quality` topic |
+| `LineItem.srv` | srv | `api_node → picker /pick` |
+| `BestPick.srv` | srv | `picker → best_pick_server /get_best_pick` |
+| `DetectedObjects.srv` | srv | `best_pick_server → detection_server /get_detections` |
+| `MoveRobot.srv` | srv | `picker → robot_server /robot_arm_move_*` |
+| `RobotServerObservation.msg` | msg | **unused** (candidate removal) |
+| `PickInfo.srv` | srv | **unused** (candidate removal) |
+| `PrintAndPick.srv` | srv | **unused** (candidate removal) |
+| `SetZPLData.srv` | srv | **unused** (candidate removal) |
+
+## 7. Lifecycle / who-starts-what
+
+Default startup is a single `ros2 launch cypick cypick.launch.py`. That brings
+up the 11 "core" nodes above but **not** `bin_present_node`,
+`camera_extrinsics_calibrator`, or the web dashboard — those run separately.
+The dashboard (`web/server.py`) is typically started via
+`web/start_server.sh` so it inherits `ROS_DOMAIN_ID=1` /
+`ROS_LOCALHOST_ONLY=1`.
+
+## 8. Rendered diagrams
+
+- `ros2-node-architecture-overview.png` — section 2
+- `ros2-node-architecture-topics.png`   — section 3
+- `ros2-node-architecture-services.png` — section 4

@@ -1,0 +1,13 @@
+---
+name: Autobag node-name vs executable-name mismatches
+description: Nodes in `ros2 node list` whose registered names differ from their executable/package names in cypick
+type: project
+originSessionId: 4877dfec-5adb-4dea-bbaf-41f5a2864d89
+---
+When auditing the running stack with `ros2 node list`, beware that some cypick executables register under a different rclpy node name. Don't flag these as "missing":
+
+- **`api_node`** (the Flask HTTP gateway, `ros2 run cypick api_node`) registers as **`/api_state_listener`** — see `autobag/src/cypick/cypick/api_node.py` line ~69 (`super().__init__('api_state_listener')`).
+
+**Why:** The Python class was named after the subscriber role (listening to state topics for the `/api/operator/status` cache) rather than the executable. An Explore agent already got this wrong once and reported `api_node` as missing.
+
+**How to apply:** When cross-referencing `start_background.sh` / launch files against `ros2 node list`, map `api_node` → `api_state_listener` before declaring anything absent. If other executables get added, check for similar mismatches in `super().__init__(...)` calls rather than trusting the executable name.

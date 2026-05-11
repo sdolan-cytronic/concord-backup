@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""
+Camera extrinsic calibration sweep.
+
+Drives the robot through a 3x3x2 grid of positions inside a user-defined
+bin box, with 3 wrist orientations at each (neutral + ±12° tilt around
+shoulder X), collecting ArUco marker observations for the full 6-DoF
+calibration solver.
+
+Workflow:
+  1. Reset existing samples (/calibrate_reset_samples).
+  2. For each pose: /robot_move_pose_absolute -> wait -> /calibrate_collect_sample.
+  3. /calibrate_solve_full and print result.
+
+Run from a sourced ROS2 environment with ROS_DOMAIN_ID=1.
+"""
+import math
+import time
+import sys
+
+import rclpy
+from rclpy.node import Node
+from std_srvs.srv import Trigger
+from cypick_msgs.srv import MoveRobot
+from geometry_msgs.msg import PoseStamped
+from sensor_msgs.msg import JointState
+
+
+# Bin box (base frame, meters) — provided by user
+BOX = {
+    'x_min': -0.3137, 'x_max': 0.2073,
+    'y_min':  0.5140, 'y_max': 0.8038,
+    'z_min': -0.0267, 'z_max': 0.2729,
+}
+BACK_WALL_BUFFER = 0.03   # 3 cm pull-back from +Y wall
+GRID_NX = 3
+GRID_NY = 3
+GRID_NZ = 2
+TILT_MAGNITUDES = [0.0, 8.0, 16.0]  # all inward (toward bin center) — never away
+
+# Default downward-facing TCP orientation (matches default_orientation in config)
+DEFAULT_RX = -3.14159
+DEFAULT_RY = -0.265
+DEFAULT_RZ = 0.0
+
+
+# ---- math helpers ---------------------------------------------------------
+def rotvec_to_quat(rx, ry, rz):
+    angle = math.sqrt(rx * rx + ry * ry + rz * rz)
+    if angle < 1e-9:
+        return (0.0, 0.0, 0.0, 1.0)
+    ax, ay, az = rx / angle, ry / angle, rz / angle
+    s = math.sin(angle / 2.0)
+    return (ax * s, ay * s, az * s, math.cos(angle / 2.0))
+
+
+def rotvec_compose(a, b):
+    """Apply rotation b after a (both as rotation vectors). Returns rotvec."""
+    # Convert to quats, multiply, back to rotvec.
+    ax, ay, az, aw = rotvec_to_quat(*a)
+    bx, by, bz, bw = rotvec_to_quat(*b)
+    # q = b * a (apply a first then b)
+    qx = bw * ax + bx * aw + by * az - bz * ay
+    qy = bw * ay - bx * az + by * aw + bz * ax
+    qz = bw * az + bx * ay - by * ax + bz * aw
+    qw = bw * aw - bx * ax - by * ay - bz * az
+    qw = max(-1.0, min(1.0, qw))
+    angle = 2.0 * math.acos(qw)
+    s = math.sqrt(max(0.0, 1.0 - qw * qw))
+    if s < 1e-9:
+        return (0.0, 0.0, 0.0)
+    return (qx / s * angle, qy / s * angle, qz / s * angle)
+
+
+def make_pose_stamped(x, y, z, rx, ry, rz):
+    qx, qy, qz, qw = rotvec_to_quat(rx, ry, rz)
+    ps = PoseStamped()
+    ps.header.frame_id = 'base_link'
+    ps.pose.position.x = x
+    ps.pose.position.y = y
+    ps.pose.position.z = z
+    ps.pose.orientation.x = qx
+    ps.pose.orientation.y = qy
+    ps.pose.orientation.z = qz
+    ps.pose.orientation.w = qw
+    return ps
+
+
+# ---- pose generation ------------------------------------------------------
+def generate_poses():
+    y_max_safe = BOX['y_max'] - BACK_WALL_BUFFER
+    xs = [BOX['x_min'] + (BOX['x_max'] - BOX['x_min']) * i / (GRID_NX - 1)
+          for i in range(GRID_NX)]
+    ys = [BOX['y_min'] + (y_max_safe - BOX['y_min']) * i / (GRID_NY - 1)
+          for i in range(GRID_NY)]
+    zs = [BOX['z_min'] + (BOX['z_max'] - BOX['z_min']) * i / (GRID_NZ - 1)
+          for i in range(GRID_NZ)]
+    cx = 0.5 * (BOX['x_min'] + BOX['x_max'])
+    cy = 0.5 * (BOX['y_min'] + y_max_safe)
+
+    poses = []
+    for z in zs:
+        for y in ys:
+            for x in xs:
+                # Inward direction in XY (toward bin center)
+                dx, dy = cx - x, cy - y
+                norm = math.hypot(dx, dy)
+                if norm < 1e-6:
+                    # Centered point — pick an arbitrary inward axis
+                    ux, uy = 1.0, 0.0
+                else:
+                    ux, uy = dx / norm, dy / norm
+                # Tilt axis is perpendicular to inward dir in horizontal plane.
+                # Rotating around (axis_x, axis_y, 0) by +angle tilts the
+                # downward TCP toward the inward direction.
+                axis_x, axis_y = -uy, ux
+                for mag_deg in TILT_MAGNITUDES:
+                    mag_rad = math.radians(mag_deg)
+                    tilt_rotvec = (axis_x * mag_rad, axis_y * mag_rad, 0.0)
+                    rx, ry, rz = rotvec_compose(
+                        (DEFAULT_RX, DEFAULT_RY, DEFAULT_RZ),
+                        tilt_rotvec)
+                    poses.append((x, y, z, rx, ry, rz))
+    return poses
+
+
+# ---- ROS client wrapper ---------------------------------------------------
+class CalibSweep(Node):
+    def __init__(self):
+        super().__init__('calib_sweep')
+        self._latest_joints = None
+        self.create_subscription(
+            JointState, '/joint_states', self._on_joints, 10)
+        self.move_cli = self.create_client(MoveRobot, '/robot_move_pose_absolute')
+        self.reset_cli = self.create_client(Trigger, '/calibrate_reset_samples')
+        self.collect_cli = self.create_client(Trigger, '/calibrate_collect_sample')
+        self.solve_cli = self.create_client(Trigger, '/calibrate_solve_full')
+
+    def _on_joints(self, msg):
+        self._latest_joints = msg
+
+    def wait_for_settle(self, timeout=15.0, pos_thresh=0.0005, settle_secs=0.5):
+        """Joint positions must change by less than pos_thresh (rad) over
+        settle_secs window. Velocity field is empty on this rig, so we
+        difference positions over time."""
+        deadline = time.time() + timeout
+        last_pos = None
+        last_change = time.time()
+        while time.time() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            j = self._latest_joints
+            if j is None or not j.position:
+                continue
+            pos = list(j.position)
+            if last_pos is None:
+                last_pos = pos
+                last_change = time.time()
+                continue
+            max_d = max(abs(a - b) for a, b in zip(pos, last_pos))
+            if max_d > pos_thresh:
+                last_change = time.time()
+                last_pos = pos
+            elif time.time() - last_change >= settle_secs:
+                return True
+        return False
+        for cli, name in ((self.move_cli, '/robot_move_pose_absolute'),
+                          (self.reset_cli, '/calibrate_reset_samples'),
+                          (self.collect_cli, '/calibrate_collect_sample'),
+                          (self.solve_cli, '/calibrate_solve_full')):
+            if not cli.wait_for_service(timeout_sec=5.0):
+                raise RuntimeError(f'Service not available: {name}')
+
+    def call_sync(self, cli, req, timeout=30.0):
+        fut = cli.call_async(req)
+        rclpy.spin_until_future_complete(self, fut, timeout_sec=timeout)
+        return fut.result()
+
+    def reset(self):
+        return self.call_sync(self.reset_cli, Trigger.Request())
+
+    def move(self, x, y, z, rx, ry, rz):
+        req = MoveRobot.Request()
+        req.target_pose = make_pose_stamped(x, y, z, rx, ry, rz)
+        return self.call_sync(self.move_cli, req, timeout=60.0)
+
+    def collect(self):
+        return self.call_sync(self.collect_cli, Trigger.Request())
+
+    def solve(self):
+        return self.call_sync(self.solve_cli, Trigger.Request(), timeout=60.0)
+
+
+# ---- main -----------------------------------------------------------------
+def main():
+    rclpy.init()
+    node = CalibSweep()
+    poses = generate_poses()
+    print(f'Generated {len(poses)} poses '
+          f'({GRID_NX}x{GRID_NY}x{GRID_NZ} grid x {len(TILT_MAGNITUDES)} inward tilts)')
+    print(f'X: [{BOX["x_min"]:.3f}, {BOX["x_max"]:.3f}]  '
+          f'Y: [{BOX["y_min"]:.3f}, {BOX["y_max"]-BACK_WALL_BUFFER:.3f}] '
+          f'(back wall buffered)  '
+          f'Z: [{BOX["z_min"]:.3f}, {BOX["z_max"]:.3f}]')
+    confirm = input('Proceed? Robot will move. [y/N] ').strip().lower()
+    if confirm != 'y':
+        print('Aborted.')
+        return
+
+    # Reset is done out-of-band (calib_samples.json cleared + calibrator restarted)
+    # because the in-process service client has trouble with this Trigger call.
+    print('\n(Skipping in-script reset; samples were cleared manually)')
+
+    captured = 0
+    skipped = 0
+    failed_moves = 0
+    for i, (x, y, z, rx, ry, rz) in enumerate(poses, 1):
+        print(f'\n[{i}/{len(poses)}] move ({x:+.3f},{y:+.3f},{z:+.3f}) '
+              f'rotvec=({rx:+.3f},{ry:+.3f},{rz:+.3f})')
+        mr = node.move(x, y, z, rx, ry, rz)
+        if not mr or not mr.success:
+            print(f'  MOVE FAILED: {mr.message if mr else "timeout"} -- skipping')
+            failed_moves += 1
+            continue
+        # Wait for the robot to actually finish the movel (the URscript socket
+        # send returns immediately, not when the move completes).
+        if not node.wait_for_settle():
+            print('  WARN: settle timeout, capturing anyway')
+        time.sleep(0.3)  # extra dwell after settle
+        cr = node.collect()
+        if not cr or not cr.success:
+            print(f'  no marker: {cr.message if cr else "timeout"}')
+            skipped += 1
+            continue
+        print(f'  captured: {cr.message}')
+        captured += 1
+
+    print(f'\n=== Sweep done ===')
+    print(f'  captured={captured} skipped={skipped} failed_moves={failed_moves}')
+
+    if captured < 3:
+        print('Not enough samples for solve, exiting.')
+        return
+
+    print('\nSolving full 6-DoF calibration...')
+    sr = node.solve()
+    if sr and sr.success:
+        print('SUCCESS:')
+        print(f'  {sr.message}')
+    else:
+        print(f'SOLVE FAILED: {sr.message if sr else "timeout"}')
+
+    rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

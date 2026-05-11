@@ -1,0 +1,45 @@
+stateDiagram-v2
+    [*] --> Idle
+
+    Idle --> OrderReceived: POST /api/line_item (WMS)
+    OrderReceived --> AwaitingBin: order parsed, queued
+    OrderReceived --> OrderFailed: malformed / duplicate
+
+    AwaitingBin --> RequestDetection: bin_present = true
+    AwaitingBin --> OrderFailed: bin timeout / operator abort
+
+    RequestDetection --> AwaitingDetection: call detection_server
+    AwaitingDetection --> SelectBestPick: detections returned
+    AwaitingDetection --> NoDetections: empty result
+
+    NoDetections --> RequestDetection: retries remaining
+    NoDetections --> OrderFailed: retries exhausted
+
+    SelectBestPick --> MoveToPrePick: target chosen
+    SelectBestPick --> NoDetections: no valid target
+
+    MoveToPrePick --> MoveToPick: approach pose reached
+    MoveToPick --> CloseGripper: at grab pose
+    CloseGripper --> VerifyGrip: grip_check_delay_sec elapsed
+
+    VerifyGrip --> Lift: gripper closed on item
+    VerifyGrip --> GripFailed: empty / slipped
+
+    GripFailed --> MoveToPrePick: retry (attempts left)
+    GripFailed --> OrderFailed: retries exhausted
+
+    Lift --> MoveToDrop: clear of bin
+    MoveToDrop --> OpenGripper: at drop pose
+    OpenGripper --> DropSettle: gripper open
+    DropSettle --> CheckRemaining: drop_delay_sec elapsed
+
+    CheckRemaining --> RequestDetection: more items in order
+    CheckRemaining --> PrintLabel: last pick complete
+
+    PrintLabel --> AckOrderComplete: print OK
+    PrintLabel --> ReprintWait: print error
+    ReprintWait --> PrintLabel: operator reprint
+    ReprintWait --> OrderFailed: operator abort
+
+    AckOrderComplete --> Idle: ACK order_complete to WMS
+    OrderFailed --> Idle: ACK order_fail to WMS

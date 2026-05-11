@@ -1,0 +1,7 @@
+{"debug":"Initializing claude.ai proxy transport for server mcpsrv_016oH5hofEMTgpcionCvfAmb","timestamp":"2026-05-06T03:01:40.715Z","sessionId":"ca7b5ac3-e86f-4659-8d7a-27a2badaae58","cwd":"/home/ros2"}
+{"debug":"Using claude.ai proxy at https://mcp-proxy.anthropic.com/v1/mcp/mcpsrv_016oH5hofEMTgpcionCvfAmb","timestamp":"2026-05-06T03:01:40.715Z","sessionId":"ca7b5ac3-e86f-4659-8d7a-27a2badaae58","cwd":"/home/ros2"}
+{"debug":"claude.ai proxy transport created successfully","timestamp":"2026-05-06T03:01:40.715Z","sessionId":"ca7b5ac3-e86f-4659-8d7a-27a2badaae58","cwd":"/home/ros2"}
+{"debug":"Starting connection with timeout of 30000ms","timestamp":"2026-05-06T03:01:40.716Z","sessionId":"ca7b5ac3-e86f-4659-8d7a-27a2badaae58","cwd":"/home/ros2"}
+{"debug":"Successfully connected (transport: claudeai-proxy) in 581ms","timestamp":"2026-05-06T03:01:41.296Z","sessionId":"ca7b5ac3-e86f-4659-8d7a-27a2badaae58","cwd":"/home/ros2"}
+{"debug":"Connection established with capabilities: {\"hasTools\":true,\"hasPrompts\":true,\"hasResources\":false,\"hasResourceSubscribe\":false,\"serverVersion\":{\"name\":\"StatelessServer\",\"version\":\"ESF\"}}","timestamp":"2026-05-06T03:01:41.296Z","sessionId":"ca7b5ac3-e86f-4659-8d7a-27a2badaae58","cwd":"/home/ros2"}
+{"debug":"Channel notifications skipped: server did not declare claude/channel capability","timestamp":"2026-05-06T03:01:41.555Z","sessionId":"ca7b5ac3-e86f-4659-8d7a-27a2badaae58","cwd":"/home/ros2"}

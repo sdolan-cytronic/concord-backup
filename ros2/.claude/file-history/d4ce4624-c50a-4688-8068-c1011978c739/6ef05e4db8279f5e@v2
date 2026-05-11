@@ -1,0 +1,33 @@
+---
+name: Autobag project — ROS2 setup essentials
+description: Critical environment + architecture facts for the autobag (cypick) ROS2 project
+type: project
+---
+
+The autobag project at `/home/ros2/autobag` is a ROS 2 Humble pick-and-place
+system for a UR10e robot. It does NOT use the official `ur_robot_driver` —
+instead `cypick/system_monitor.py` talks to the robot via direct RTDE socket
+and publishes `/joint_states` + a single `base_link → tool0` TF.
+
+**Why:** The user explicitly chose this lightweight path; the project relies
+on the URDF only for FK in calibration code, not for a full
+`robot_state_publisher` chain. There is no `robot_state_publisher` running.
+Don't suggest adding the UR driver.
+
+**How to apply:**
+- `ROS_DOMAIN_ID=1` and `ROS_LOCALHOST_ONLY=1` are required for every node.
+  Set in `~/.profile` (not just `~/.bashrc`) so non-interactive shells
+  inherit them. Any background script that doesn't export these will land
+  on a separate DDS bus and look "broken" with no error.
+- Launch the dashboard via `/home/ros2/autobag/web/start_server.sh`, never
+  `python3 server.py` directly — the wrapper exports the env.
+- The dashboard server (`web/server.py`) runs a Flask app on port 8080 with
+  an embedded `DashboardBridge` rclpy node. `ROS_SETUP` constant at line 59
+  already exports the right env for nodes the dashboard launches.
+- Camera calibration uses `camera_extrinsics_calibrator` which detects an
+  ArUco marker (DICT_4X4_50, ID 0, **33.5 mm** edge-to-edge) on the back of
+  J5/wrist_2 and computes `base_link → camera_link` translation only
+  (rotation is kept from the existing saved value). Saved in
+  `src/cypick/config/system_config.yaml` under `camera_transform`.
+- See `/home/ros2/autobag/SESSION_NOTES_2026-04-07.md` for the full session
+  history including bug fixes, dashboard reorganisation, and pending items.

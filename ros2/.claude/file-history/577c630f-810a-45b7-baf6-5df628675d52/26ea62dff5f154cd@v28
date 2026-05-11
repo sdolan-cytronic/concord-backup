@@ -1,0 +1,184 @@
+/**:
+  ros__parameters:
+    network:
+      robot_ip: 192.168.203.105
+      urscript_port: 30002
+      api_port: 5000
+      label_printer_ip: 10.64.19.124
+      label_printer_port: 9100
+      wms_close_bin_url: https://api.cytronic.ai/picker/complete/
+      detection_api_url: https://serverless.roboflow.com
+    frames:
+      base_frame: base_link
+      tool_frame: tool0
+      camera_frame: camera_color_optical_frame
+    robot_motion:
+      max_acc: 0.9
+      max_vel: 0.25
+      approach_height: 0.03
+      pick_suction_on_get_grip_delay_time: 0.2
+      drop_suction_off_delay_time: 0.1
+      drop_height: 0.05
+      sleep_time: 0.2
+      end_effector_width: 0.05
+      suction_sensor_enabled: false
+      socket_timeout: 2.0
+      reconnect_wait_timeout: 5.0
+      connection_check_rate_hz: 1.0
+    workspace:
+      x_min_limit: -0.3448
+      x_max_limit: 0.2078
+      y_min_limit: 0.4907
+      y_max_limit: 0.8066
+      ceiling: 0.4
+      floor: -0.0266
+      tote_x_min_limit: -0.268
+      tote_x_max_limit: 0.266
+      tote_y_min_limit: -0.73
+      tote_y_max_limit: 0.1
+      tote_z_max_limit: 1.9
+      tote_z_min_limit: -0.266
+    waypoints:
+      return_pose_x: 0.371
+      return_pose_y: -0.226
+      return_pose_z: 0.106
+      home_pose_x: 0.325
+      home_pose_y: 0.344
+      home_pose_z: 0.439
+      safe_high_bin_center_pose_x: 0.017
+      safe_high_bin_center_pose_y: 0.494
+      safe_high_bin_center_pose_z: 0.439
+      safe_high_outside_port_diagonal_to_tote_pose_x: 0.358
+      safe_high_outside_port_diagonal_to_tote_pose_y: 0.059
+      safe_high_outside_port_diagonal_to_tote_pose_z: 0.439
+      destination_tote_pose_x: 0.391
+      destination_tote_pose_y: -0.226
+      destination_tote_pose_z: 0.439
+      default_orientation_rx: -3.14159
+      default_orientation_ry: -0.265
+      default_orientation_rz: 0.0
+    search:
+      max_penetration_depth: 0.03
+      search_step_size: 0.005
+      search_velocity: 0.03
+      search_force_limit: 5.0
+    size_gate:
+      size_gate_units: mm
+      size_gate_tolerance_pct: 12.5
+    io_pins:
+      bin_proximity_input: 4
+      tote_present_input: 0
+      autobagger_connected_input: 2
+      vacuum_output: 4
+      autobag_cycle_output: 0
+      vacuum_switch_out1_tool_input: 16
+      vacuum_switch_out2_tool_input: 17
+      suction_sensor_tool_pin: 1
+      autobag_ready_input: 0
+      autobag_error_input: 1
+      robot_moving_rtde_register: 12
+      robot_in_or_over_bin_rtde_register: 13
+    urscript_gen:
+      max_acc: 0.9
+      max_vel: 0.25
+      jog_acc: 0.5
+      jog_vel: 0.25
+      blend_radius_large: 0.2
+      blend_radius_medium: 0.15
+      blend_radius_small: 0.1
+      vacuum_start_delay: 0.1
+      autobag_cycle_pulse_duration: 2.0
+      autobag_poll_sleep: 0.1
+    system_monitor:
+      poll_rate_hz: 10.0
+      joint_names:
+      - shoulder_pan_joint
+      - shoulder_lift_joint
+      - elbow_joint
+      - wrist_1_joint
+      - wrist_2_joint
+      - wrist_3_joint
+    detection_server:
+      api_key: 8rZEZ0P9ugiJuhxdOVBc
+      workspace_name: carton-eez7p
+      workflow_id: wholesalebb
+      roi:
+      - 0
+      - 0
+      - -1
+      - -1
+      roi_x: 250
+      roi_y: 4
+      roi_width: 900
+      roi_height: 610
+      warmup_image_size: 640
+      temp_image_path: temp_image.png
+      plane_region_scale: 1.5
+      plane_min_points: 50
+      ransac_threshold: 0.01
+      ransac_max_iterations: 1000
+      ransac_min_samples: 3
+      depth_filter_enabled: true
+      depth_median_kernel: 5
+      min_valid_depth: 0.1
+      max_valid_depth: 5.0
+      min_plane_fit_quality: 0.3
+      confidence_threshold: 0.5
+      flatness_margin: 0.2
+      normal_margin: 0.3
+      flatness_decay_constant: 0.01
+      normal_gradient_scale: 5.0
+      min_surface_points_flatness: 10
+      min_surface_points_normal: 20
+      debug_mode: false
+      save_debug_images: false
+      visualize_plane_fit: false
+    camera_transform:
+      x: 0.0553
+      y: -0.6406
+      z: 1.0976
+      yaw: -1.57259
+      pitch: 1.56941
+      roll: 3.14041
+      frame_id: base_link
+      child_frame_id: camera_link
+    label_printer:
+      printer_ip: 10.64.19.124
+      printer_port: 9100
+    line_item:
+      state_machine_rate_hz: 10.0
+      online_timeout_secs: 2
+      bin_timeout_secs: 1
+      line_item_timeout_secs: 30
+      tote_timeout_secs: 1
+      robot_msg_timeout_secs: 2
+      service_timeout_sec: 2.0
+      move_timeout_sec: 20.0
+      best_pick_timeout_sec: 5.0
+      best_pick_max_wait_count: 100
+    api_node:
+      flask_host: 0.0.0.0
+      flask_port: 5000
+      service_wait_timeout: 2.0
+      service_call_timeout: 160.0
+      valid_units:
+      - mm
+      - in
+      - m
+    resource_monitor:
+      poll_interval_sec: 5.0
+      rss_warn_mb: 500.0
+      cpu_warn_pct: 80.0
+      workspace_mem_warn_mb: 2000.0
+      leak_window_size: 60
+      leak_growth_threshold_mb: 50.0
+    image_capture:
+      enabled: false
+      upload_url: http://localhost:9090/api/upload
+      upload_timeout_sec: 10.0
+      machine_id: ''
+    pick_recorder:
+      enabled: true
+      upload_url: http://localhost:9090/api/pick
+      upload_timeout_sec: 15.0
+      machine_id: ''
